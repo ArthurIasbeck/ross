@@ -216,7 +216,8 @@ class ReduceModel:
         Notes
         -----
         The magnetic-bearing control axes are rotated by 45 degrees before
-        being coupled to the reduced rotor model.
+        being coupled to the reduced rotor model. Both the current inputs and
+        the displacement outputs are expressed in the rotated v/w axes.
 
         Examples
         --------
@@ -262,8 +263,12 @@ class ReduceModel:
         A = np.block([[zeros(m, m), np.eye(m)], [-M_m_I @ self.K_m, -M_m_I @ self.C_m]])
         B = np.block([[zeros(m, N)], [M_m_I @ Phi_T]])
 
-        A_star = A + B @ phi @ K_x @ R @ phi_t @ Phi @ H
-        B_star = B @ phi @ K_i
+        # Forces act on the X/Y axes, while currents, sensors and controllers
+        # use the rotated v/w axes: the negative stiffness is R^T K_x R in
+        # X/Y, and v/w currents are mapped to X/Y forces through R^T.
+        R_T = np.transpose(R)
+        A_star = A + B @ phi @ R_T @ K_x @ R @ phi_t @ Phi @ H
+        B_star = B @ phi @ R_T @ K_i
         C_star = R @ phi_t @ Phi @ H
         D_star = zeros(n_c, n_c)
 

@@ -2,7 +2,6 @@ from copy import deepcopy
 
 import numpy as np
 import control as ct
-from scipy.linalg import block_diag
 from scipy.signal import chirp
 
 from ross.bearings.magnetic.amb_utils import get_ambs
@@ -477,36 +476,40 @@ class AmbSystemIdentification:
 
     @staticmethod
     def _closed_loop_outputs(plant, controller):
-        """Build a closed-loop system with displacement and current outputs."""
-        # Plant inputs are physical X/Y currents while its outputs and the
-        # controllers use the bearing's rotated v/w coordinates.
-        theta = np.pi / 4
-        rotation = np.array(
+        """Build a closed-loop system with displacement and current outputs.
+
+        The plant inputs (currents) and outputs (displacements) are both in
+        the bearing's rotated v/w axes, as are the controllers. The input is
+        a sensor disturbance ``d``, so the controller error is ``-(y + d)``:
+
+            u = -(I + C P)^-1 C d
+            y = P u = -(I + P C)^-1 P C d
+
+        The returned system stacks the displacement outputs ``y`` on top of
+        the current outputs ``u``.
+        """
+        # Current driven by a sensor disturbance in negative feedback.
+        current_response = -ct.feedback(controller, plant)
+        A_u, B_u = current_response.A, current_response.B
+        C_u, D_u = current_response.C, current_response.D
+
+        # Displacement follows from the plant driven by that current, with
+        # states ordered as [current-loop states, plant states].
+        A_p, B_p, C_p, D_p = plant.A, plant.B, plant.C, plant.D
+        A = np.block(
             [
-                [np.cos(theta), np.sin(theta)],
-                [-np.sin(theta), np.cos(theta)],
+                [A_u, np.zeros((A_u.shape[0], A_p.shape[1]))],
+                [B_p @ C_u, A_p],
             ]
         )
-        input_rotation = block_diag(
-            *[rotation for _ in range(plant.ninputs // 2)]
+        B = np.vstack((B_u, B_p @ D_u))
+        C = np.vstack(
+            (
+                np.hstack((D_p @ C_u, C_p)),
+                np.hstack((C_u, np.zeros((C_u.shape[0], A_p.shape[1])))),
+            )
         )
-        plant = ct.ss(
-            plant.A,
-            plant.B @ input_rotation.T,
-            plant.C,
-            plant.D @ input_rotation.T,
-            plant.dt,
-        )
-
-        displacement_response = ct.feedback(plant, controller)
-        current_response = ct.feedback(controller, plant)
-
-        # A positive disturbance at the sensor is equivalent to a negative
-        # reference input for the standard negative-feedback interconnection.
-        A = block_diag(displacement_response.A, current_response.A)
-        B = -np.vstack((displacement_response.B, current_response.B))
-        C = block_diag(displacement_response.C, current_response.C)
-        D = -np.vstack((displacement_response.D, current_response.D))
+        D = np.vstack((D_p @ D_u, D_u))
         return ct.ss(A, B, C, D)
 
     # TODO: Reduzir a complexidade cognitiva desse método

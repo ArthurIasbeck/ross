@@ -243,12 +243,7 @@ class SystemIdentification:
         self.last_cost = 0.0  # Value of the last cost calculation
 
         self.de_generation = 0  # Current generation counter for DE
-        self.prev_cost = np.inf  # Previous cost value for stagnation check
-        self.stagnation_count = (
-            0  # Counter for consecutive iterations with no improvement
-        )
-        self.max_stagnation = 10  # Maximum allowed iterations without improvement
-        self.atol = 1e-4  # Absolute tolerance for convergence
+        self.atol = 1e-8  # Absolute tolerance for convergence (normalized cost)
 
         self.opt_iteration = 0  # Iteration counter for SLSQP
 
@@ -304,9 +299,15 @@ class SystemIdentification:
         """
         Evaluate the transfer-function identification objective.
 
-        The objective is one half of the sum of squared errors between the
-        reference output and the forced response of a second-order transfer
-        function. Transfer functions with an unstable pole are rejected.
+        The objective is the sum of squared errors between the reference
+        output and the forced response of a second-order transfer function,
+        normalized by the energy of the mean-removed reference output. The
+        normalization makes the cost independent of the signal scale (AMB
+        displacements are typically of order 1e-11 m), so that the absolute
+        tolerances of the optimizers are meaningful. A cost of 0 is a perfect
+        fit, and the fitness in percent equals ``100 * (1 - sqrt(cost))``.
+        If the reference output is constant, the sum of squared errors is not
+        normalized. Transfer functions with an unstable pole are rejected.
 
         Parameters
         ----------
@@ -348,20 +349,25 @@ class SystemIdentification:
             response = ct.forced_response(G, T=self.t_ref, U=self.i_ref)
             y = response.outputs
 
-            err = y - self.y_ref
-            cost = 0.5 * np.sum(err**2)
+            y_ref = np.asarray(self.y_ref)
+            err = y - y_ref
+            reference_energy = np.sum((y_ref - np.mean(y_ref)) ** 2)
+            if reference_energy == 0:
+                reference_energy = 1.0
+            cost = np.sum(err**2) / reference_energy
 
         self.last_cost = cost
         return cost
 
     def _de_callback(self, xk, convergence):
         """
-        Report progress and detect stagnation during Differential Evolution.
+        Report progress during Differential Evolution.
 
         This callback is passed to :func:`scipy.optimize.differential_evolution`.
-        It evaluates the current best candidate, prints progress, and requests
-        termination after too many consecutive iterations without sufficient
-        cost improvement.
+        It evaluates the current best candidate and prints progress. It never
+        requests termination: the optimization stops only by the internal
+        convergence criterion of SciPy (``tol`` and ``atol``) or by
+        ``maxiter``.
 
         Parameters
         ----------
@@ -373,8 +379,7 @@ class SystemIdentification:
         Returns
         -------
         stop : bool
-            ``True`` when stagnation has reached ``max_stagnation``;
-            otherwise ``False``.
+            Always ``False``, so that SciPy decides when to stop.
 
         Examples
         --------
@@ -395,21 +400,8 @@ class SystemIdentification:
         current_cost = self._cost(xk)
         X_str = np.array2string(np.asarray(xk), precision=6, floatmode="fixed")
         print(
-            f"Generation {self.de_generation:03d} | cost={current_cost:.6f} | x_best={X_str} | conv={convergence}"
+            f"Generation {self.de_generation:03d} | cost={current_cost:.3e} | x_best={X_str} | conv={convergence}"
         )
-
-        if abs(self.prev_cost - current_cost) < self.atol:
-            self.stagnation_count += 1
-        else:
-            self.stagnation_count = 0
-
-        self.prev_cost = current_cost
-
-        if self.stagnation_count >= self.max_stagnation:
-            print(
-                f"Optimization stopped by stagnation after {self.stagnation_count} iterations."
-            )
-            return True
 
         return False
 
@@ -443,7 +435,7 @@ class SystemIdentification:
         self.opt_iteration += 1
         X_str = np.array2string(np.asarray(xk), precision=6, floatmode="fixed")
         print(
-            f"Iteration {self.opt_iteration:04d} | x_best={X_str} | cost={self.last_cost:.4f}"
+            f"Iteration {self.opt_iteration:04d} | x_best={X_str} | cost={self.last_cost:.3e}"
         )
 
     def _simulate_with_optimal_x0(self, A, B):
@@ -504,7 +496,7 @@ class SystemIdentification:
         >>> from unittest.mock import patch
         >>> def fake_differential_evolution(func, bounds, callback, **kwargs):
         ...     x = np.array([0.1, 0.01, 0.02, 0.01])
-        ...     return SimpleNamespace(x=x, fun=func(x))
+        ...     return SimpleNamespace(x=x, fun=func(x), message="")
         >>> with patch(
         ...     "ross.bearings.magnetic.system_identification.differential_evolution",
         ...     fake_differential_evolution,
@@ -540,6 +532,7 @@ class SystemIdentification:
         toc = time.time()
 
         print(f"Optimization finished in: {toc - tic:.2f} s")
+        print(f"Stop reason: {self.result.message}")
         print(f"Best x: {self.result.x} | Best cost: {self.result.fun}")
         Kp, Tp1, Tp2, Tz = self.result.x
         s = ct.tf("s")
