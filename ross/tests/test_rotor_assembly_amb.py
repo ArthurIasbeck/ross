@@ -74,10 +74,7 @@ def test_system_identification_identify_propagates_model_and_fitness(monkeypatch
     assert identification.identify(method="de") == expected
 
 
-@pytest.mark.parametrize("method", ["de", "slsqp"])
-def test_system_identification_transfer_methods_return_model_fitness_and_output(
-    monkeypatch, method
-):
+def test_system_identification_de_returns_model_fitness_and_output(monkeypatch):
     from types import SimpleNamespace
 
     import ross.bearings.magnetic.system_identification as system_identification
@@ -88,24 +85,16 @@ def test_system_identification_transfer_methods_return_model_fitness_and_output(
     )
     x = np.array([0.001, 0.001, 0.001, 0.001])
 
-    if method == "de":
+    def fake_differential_evolution(func, bounds, callback, **kwargs):
+        return SimpleNamespace(x=x, fun=func(x), message="")
 
-        def fake_differential_evolution(func, bounds, callback, **kwargs):
-            return SimpleNamespace(x=x, fun=func(x))
+    monkeypatch.setattr(
+        system_identification,
+        "differential_evolution",
+        fake_differential_evolution,
+    )
 
-        monkeypatch.setattr(
-            system_identification,
-            "differential_evolution",
-            fake_differential_evolution,
-        )
-    else:
-
-        def fake_minimize(fun, x0, method, callback, options):
-            return SimpleNamespace(x=x, fun=fun(x))
-
-        monkeypatch.setattr(system_identification, "minimize", fake_minimize)
-
-    model, fitness, model_output = getattr(identification, f"_identify_{method}")()
+    model, fitness, model_output = identification._identify_de()
 
     assert isinstance(model, ct.TransferFunction)
     assert isinstance(fitness, float)
@@ -555,88 +544,77 @@ def test_run_amb_system_identification(monkeypatch):
         for axis in ("v", "w")
     }
 
-    for method in ["de", "slsqp"]:
-        result = rotor.run_amb_system_identification(
-            method,
-            dt=0.1,
-            speed=0,
-            time_to_converge=None,
-            disturbance_changing_time=0.2,
-            disturbance_steady_time=0.2,
-            disturbance_n_steps=2,
-            disturbance_step_amplitude=10e-6,
-        )
+    result = rotor.run_amb_system_identification(
+        "de",
+        dt=0.1,
+        speed=0,
+        time_to_converge=None,
+        disturbance_changing_time=0.2,
+        disturbance_steady_time=0.2,
+        disturbance_n_steps=2,
+        disturbance_step_amplitude=10e-6,
+    )
 
-        assert isinstance(result, AmbSystemIdentificationResult)
-        assert result.method == method
-        assert set(result.models) == expected_keys
-        assert set(result.time_data) == expected_keys
-        assert set(result.frequency_data) == expected_keys
-        assert set(result.frequency_response) == expected_keys
+    assert isinstance(result, AmbSystemIdentificationResult)
+    assert result.method == "de"
+    assert set(result.models) == expected_keys
+    assert set(result.time_data) == expected_keys
+    assert set(result.frequency_data) == expected_keys
+    assert set(result.frequency_response) == expected_keys
 
-        for key in expected_keys:
-            model = result.models[key]
-            data = result.time_data[key]
-            fr_data = result.frequency_data[key]
-            input_response = result.frequency_response[key]
-            assert set(data) == {
-                "t_ident",
-                "d_ident",
-                "current_ident",
-                "disp_ident",
-                "model_output_ident",
-            }
-            assert set(fr_data) == {
-                "t_fr",
-                "d_fr",
-                "current_fr",
-                "disp_fr",
+    for key in expected_keys:
+        model = result.models[key]
+        data = result.time_data[key]
+        fr_data = result.frequency_data[key]
+        input_response = result.frequency_response[key]
+        assert set(data) == {
+            "t_ident",
+            "d_ident",
+            "current_ident",
+            "disp_ident",
+            "model_output_ident",
+        }
+        assert set(fr_data) == {
+            "t_fr",
+            "d_fr",
+            "current_fr",
+            "disp_fr",
+            "f",
+            "abs_fr",
+            "phase_fr",
+            "fr",
+            "model_magnitude",
+            "model_phase",
+        }
+        assert set(input_response) == {
+            "outputs",
+        }
+        assert set(input_response["outputs"]) == expected_keys
+        for output_data in input_response["outputs"].values():
+            assert set(output_data) == {
                 "f",
                 "abs_fr",
                 "phase_fr",
                 "fr",
-                "model_magnitude",
-                "model_phase",
             }
-            assert set(input_response) == {
-                "outputs",
-            }
-            assert set(input_response["outputs"]) == expected_keys
-            for output_data in input_response["outputs"].values():
-                assert set(output_data) == {
-                    "f",
-                    "abs_fr",
-                    "phase_fr",
-                    "fr",
-                }
-                assert output_data["f"].size == output_data["fr"].size
-            assert data["t_ident"].size == data["d_ident"].size
-            assert data["t_ident"].size == data["model_output_ident"].size
-            assert fr_data["t_fr"].size == fr_data["d_fr"].size
-            assert fr_data["f"].size == fr_data["fr"].size
-            for value in data.values():
-                assert np.all(np.isfinite(value))
-            for value in fr_data.values():
-                assert np.all(np.isfinite(value))
+            assert output_data["f"].size == output_data["fr"].size
+        assert data["t_ident"].size == data["d_ident"].size
+        assert data["t_ident"].size == data["model_output_ident"].size
+        assert fr_data["t_fr"].size == fr_data["d_fr"].size
+        assert fr_data["f"].size == fr_data["fr"].size
+        for value in data.values():
+            assert np.all(np.isfinite(value))
+        for value in fr_data.values():
+            assert np.all(np.isfinite(value))
 
-            if method in ["de", "slsqp"]:
-                assert isinstance(model, ct.TransferFunction)
-                assert len(model.num[0][0]) > 0
-                assert len(model.den[0][0]) > 0
-                assert np.all(np.isfinite(model.num[0][0]))
-                assert np.all(np.isfinite(model.den[0][0]))
-            else:
-                assert isinstance(model, ct.StateSpace)
-                assert model.A.shape[0] == model.A.shape[1]
-                assert model.B.shape[0] == model.A.shape[0]
-                assert model.C.shape[1] == model.A.shape[0]
-                assert np.all(np.isfinite(model.A))
-                assert np.all(np.isfinite(model.B))
-                assert np.all(np.isfinite(model.C))
-                assert np.all(np.isfinite(model.D))
+        assert isinstance(model, ct.TransferFunction)
+        assert len(model.num[0][0]) > 0
+        assert len(model.den[0][0]) > 0
+        assert np.all(np.isfinite(model.num[0][0]))
+        assert np.all(np.isfinite(model.den[0][0]))
 
-            assert data["t_ident"].size > 0
-            assert np.all(np.diff(data["t_ident"]) >= 0)
+        assert data["t_ident"].size > 0
+        assert np.all(np.diff(data["t_ident"]) >= 0)
 
     forced_response_calls = []
     original_forced_response = ct.forced_response
@@ -886,10 +864,11 @@ def _fake_identification_workflow(monkeypatch, rotor):
     class FakeSystemIdentification:
         def __init__(self, **kwargs):
             calls["init"].append(kwargs)
+            self.t_ref = kwargs["t_ref"]
 
         def identify(self, method, **kwargs):
             calls["identify"].append((method, kwargs))
-            return ct.tf([1.0], [1.0]), -1.0, np.zeros(6)
+            return ct.tf([1.0], [1.0]), -1.0, np.zeros(self.t_ref.size)
 
         def simulate_closed_loop(self, model, t, d):
             assert t[0] == 0  # Simulated before trimming
@@ -977,7 +956,7 @@ def test_amb_freq_identification_workflow(monkeypatch):
 
 @pytest.mark.parametrize(
     "method, changing_time, steady_time",
-    [("freq", 0.02, 0.1), ("de", 0.5, 5), ("slsqp", 0.5, 5)],
+    [("freq", 0.02, 0.1), ("time", 0.02, 0.1), ("de", 0.5, 5)],
 )
 def test_amb_identification_prbs_defaults(
     monkeypatch, method, changing_time, steady_time
@@ -985,8 +964,10 @@ def test_amb_identification_prbs_defaults(
     rotor = rotor_example_amb_simple()
     calls = _fake_identification_workflow(monkeypatch, rotor)
     options = {"time_to_converge": None}
+    if method in ("freq", "time"):
+        options.update(n_poles=8, n_zeros=5)
     if method == "freq":
-        options.update(n_poles=8, n_zeros=5, disturbance_chirp_duration=5.0)
+        options["disturbance_chirp_duration"] = 5.0
 
     def prbs_calls():
         if method == "freq":
@@ -1002,6 +983,96 @@ def test_amb_identification_prbs_defaults(
     )
     assert prbs_calls()[-1]["changing_time"] == 0.3
     assert prbs_calls()[-1]["steady_time"] == 0.7
+
+
+def test_amb_time_identification_fits_complete_record_then_trims(monkeypatch):
+    rotor = rotor_example_amb_simple()
+    calls = _fake_identification_workflow(monkeypatch, rotor)
+
+    result = rotor.run_amb_system_identification(
+        "time", n_poles=8, n_zeros=5, time_to_converge=0.5
+    )
+
+    assert calls["init"]
+    for options in calls["init"]:
+        assert options["t_ref"].size == 4  # The complete record is identified.
+    for key, data in result.time_data.items():
+        assert np.all(data["t_ident"] >= 0.5)
+        assert data["t_ident"].size == data["model_output_ident"].size
+        assert data["t_ident"].size < 4
+
+
+def test_amb_time_identification_requires_order_before_simulating(monkeypatch):
+    rotor = rotor_example_amb_simple()
+    calls = _fake_identification_workflow(monkeypatch, rotor)
+
+    with pytest.raises(ValueError, match="n_poles"):
+        rotor.run_amb_system_identification("time", n_zeros=1)
+    assert calls["simulation"] == []
+
+
+def test_amb_time_identification_chirp_must_exceed_time_to_converge(monkeypatch):
+    rotor = rotor_example_amb_simple()
+    calls = _fake_identification_workflow(monkeypatch, rotor)
+
+    with pytest.raises(ValueError, match="must be greater than 'time_to_converge'"):
+        rotor.run_amb_system_identification(
+            "time", n_poles=2, n_zeros=1, disturbance_chirp_duration=0.5
+        )
+    assert calls["simulation"] == []
+
+
+def test_amb_time_identification_none_chirp_duration_uses_default(monkeypatch):
+    rotor = rotor_example_amb_simple()
+    _fake_identification_workflow(monkeypatch, rotor)
+
+    result = rotor.run_amb_system_identification(
+        "time",
+        n_poles=2,
+        n_zeros=1,
+        dt=0.1,
+        time_to_converge=None,
+        disturbance_chirp_duration=None,
+    )
+    assert len(result.models) == 2
+
+
+def test_amb_time_identification_forwards_options_to_time_tfest(monkeypatch):
+    from types import SimpleNamespace
+
+    import ross.bearings.magnetic.system_identification as system_identification
+    from ross.bearings.magnetic.system_identification import SystemIdentification
+
+    rotor = rotor_example_amb_simple()
+    _fake_identification_workflow(monkeypatch, rotor)
+    # The simulations are faked, but the real identification runs on their output.
+    monkeypatch.setattr(
+        "ross.bearings.magnetic.amb_system_identification.SystemIdentification",
+        SystemIdentification,
+    )
+    received = []
+
+    def recording_time_tfest(t, u, y, n_poles, n_zeros, **options):
+        received.append({"n_poles": n_poles, "n_zeros": n_zeros, **options})
+        return SimpleNamespace(to_tf=lambda: ct.tf([0.0], [1.0, 1.0]), fit_percent=0.0)
+
+    monkeypatch.setattr(system_identification, "time_tfest", recording_time_tfest)
+
+    rotor.run_amb_system_identification(
+        "time",
+        n_poles=2,
+        n_zeros=1,
+        hold="foh",
+        init_method="svf",
+        time_to_converge=None,
+    )
+
+    assert received
+    for options in received:
+        assert options["n_poles"] == 2
+        assert options["n_zeros"] == 1
+        assert options["hold"] == "foh"
+        assert options["init_method"] == "svf"
 
 
 def test_amb_sensor_disturbance_goes_through_the_whole_controller():
@@ -1295,3 +1366,76 @@ def test_amb_system_identification_plot_methods_warn_without_data():
         assert result.plot_time_data() is None
     with pytest.warns(UserWarning, match="No frequency-domain data"):
         assert result.plot_frequency_data() is None
+
+
+def test_amb_time_response_is_finite_for_complex_controllers():
+    from ross.bearings.magnetic.amb_models import (
+        rotor_example_amb_complex_controllers,
+    )
+    from ross.bearings.magnetic.amb_time_response import AmbTimeResponse
+
+    t = np.linspace(0, 0.5, 5001)
+    sim = AmbTimeResponse(
+        rotor_example_amb_complex_controllers(), t=t, speed=0, x_0=1e-4
+    )
+    _, x, _ = sim.run()
+
+    assert np.all(np.isfinite(x))
+
+
+def test_amb_time_response_balancing_keeps_simple_rotor_response(monkeypatch):
+    import ross.bearings.magnetic.amb_time_response as amb_time_response
+    from ross.bearings.magnetic.amb_time_response import AmbTimeResponse
+
+    t = np.linspace(0, 0.5, 5001)
+    _, balanced, _ = AmbTimeResponse(
+        rotor_example_amb_simple(), t=t, speed=0, x_0=1e-4
+    ).run()
+
+    def identity_balance(A, permute, separate):
+        return A, (np.ones(A.shape[0]), None)
+
+    monkeypatch.setattr(amb_time_response, "matrix_balance", identity_balance)
+    _, unbalanced, _ = AmbTimeResponse(
+        rotor_example_amb_simple(), t=t, speed=0, x_0=1e-4
+    ).run()
+
+    assert_allclose(
+        balanced, unbalanced, rtol=1e-6, atol=1e-6 * np.max(np.abs(unbalanced))
+    )
+
+
+def test_amb_time_identification_matches_frf_in_sign_and_gain(monkeypatch):
+    import ross.bearings.magnetic.system_identification as system_identification
+    from ross.bearings.magnetic.amb_utils import get_ambs
+
+    monkeypatch.setattr(system_identification, "rng", np.random.default_rng(0))
+    rotor = rotor_example_amb_simple()
+    result = rotor.run_amb_system_identification(
+        "time", n_poles=2, n_zeros=1, hold="foh", dt=1e-4
+    )
+
+    assert set(result.models) == {
+        f"{amb.tag} - {axis}" for amb in get_ambs(rotor) for axis in ("v", "w")
+    }
+    for key in result.models:
+        data = result.frequency_data[key]
+        in_band = (data["f"] >= 1.0) & (data["f"] <= 1000.0)
+        model_fr = data["model_magnitude"] * np.exp(1j * data["model_phase"])
+        measured = data["fr"][in_band]
+        error = np.linalg.norm(measured - model_fr[in_band]) / np.linalg.norm(measured)
+        assert error < 0.10, key
+
+
+def test_amb_time_identification_complex_rotor_meets_frequency_criterion(monkeypatch):
+    import ross.bearings.magnetic.system_identification as system_identification
+    from ross.bearings.magnetic.amb_models import rotor_example_amb_complex_controllers
+
+    monkeypatch.setattr(system_identification, "rng", np.random.default_rng(1))
+    result = rotor_example_amb_complex_controllers().run_amb_system_identification(
+        "time", n_poles=6, n_zeros=4, hold="foh", dt=1e-4
+    )
+
+    for key in result.models:
+        assert result.fit["time"][key] > 99, key
+        assert result.fit["freq"][key] > 95, key

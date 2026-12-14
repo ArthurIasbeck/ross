@@ -4,10 +4,11 @@ from warnings import warn
 import control as ct
 import numpy as np
 from scipy.linalg import matrix_balance
-from scipy.optimize import differential_evolution, minimize
+from scipy.optimize import differential_evolution
 from scipy.signal import chirp
 
 from ross.bearings.magnetic.tfest import tfest
+from ross.bearings.magnetic.time_tfest import time_tfest
 from ross.utils import compute_freq_resp
 
 rng = np.random.default_rng(int(time.time()))
@@ -213,6 +214,70 @@ def get_ident_disturbance(dt, method, **kwargs):
     return get_prbs_ident_disturbance(dt, **kwargs)
 
 
+def _balanced_ss(system):
+    """
+    Return a balanced state-space realization of a linear system.
+
+    The balancing is a diagonal similarity transform, so the input-output map is
+    unchanged. It handles the large spread of coefficients of high-order models.
+
+    Parameters
+    ----------
+    system : control.TransferFunction or control.StateSpace
+        Linear time-invariant system.
+
+    Returns
+    -------
+    control.StateSpace
+        Balanced realization. A system without states is returned unchanged.
+
+    Examples
+    --------
+    >>> system = ct.tf([1.0], [1.0, 2.0])
+    >>> balanced = _balanced_ss(system)
+    >>> bool(np.allclose(ct.evalfr(balanced, 1j), ct.evalfr(system, 1j)))
+    True
+    """
+    system = ct.ss(system)
+    if system.nstates == 0:
+        return system
+    A, (scale, _) = matrix_balance(system.A, permute=False, separate=True)
+    return ct.ss(
+        A,
+        system.B / scale[:, None],
+        system.C * scale,
+        system.D,
+    )
+
+
+def _check_required_arguments(method, required):
+    """
+    Raise ``ValueError`` if a required argument of an identification method is missing.
+
+    Parameters
+    ----------
+    method : str
+        Name of the identification method, used in the message.
+    required : dict
+        Argument names mapped to their values. A value of ``None`` means missing.
+
+    Raises
+    ------
+    ValueError
+        If any argument is ``None``.
+
+    Examples
+    --------
+    >>> _check_required_arguments("time", {"n_poles": 2, "n_zeros": None})
+    Traceback (most recent call last):
+    ...
+    ValueError: Method 'time' requires: n_zeros.
+    """
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise ValueError(f"Method '{method}' requires: {', '.join(missing)}.")
+
+
 class SystemIdentification:
     """
     Identify dynamic systems from input and output data.
@@ -221,8 +286,8 @@ class SystemIdentification:
 
     - ``"de"``: Differential Evolution optimization of transfer-function
       parameters.
-    - ``"slsqp"``: SLSQP (Sequential Least Squares Programming)
-      optimization of transfer-function parameters.
+    - ``"time"``: fit of a transfer function to the closed-loop time response,
+      with ``time_tfest``.
     - ``"freq"``: fit of a transfer function of chosen order to the open-loop
       frequency response recovered from closed-loop data.
 
@@ -292,12 +357,9 @@ class SystemIdentification:
         self.function_call = 0  # Counter for cost function calls
 
         self.result = None  # Result object from the optimization
-        self.last_cost = 0.0  # Value of the last cost calculation
 
         self.de_generation = 0  # Current generation counter for DE
         self.atol = 1e-8  # Absolute tolerance for convergence (normalized cost)
-
-        self.opt_iteration = 0  # Iteration counter for SLSQP
 
     def _fitness(self, y_pred):
         """Calculate the model fitness against the reference output.
@@ -368,7 +430,6 @@ class SystemIdentification:
 
         Notes
         -----
-        The value is also stored in :attr:`last_cost`, and
         :attr:`function_call` is incremented on each invocation.
 
         Examples
@@ -403,7 +464,6 @@ class SystemIdentification:
                 reference_energy = 1.0
             cost = np.sum(err**2) / reference_energy
 
-        self.last_cost = cost
         return cost
 
     def _de_callback(self, xk, convergence):
@@ -451,39 +511,6 @@ class SystemIdentification:
         )
 
         return False
-
-    def _slsqp_callback(self, xk):
-        """
-        Report progress during SLSQP optimization.
-
-        This callback is passed to :func:`scipy.optimize.minimize` and prints
-        the current parameter vector and most recently calculated cost.
-
-        Parameters
-        ----------
-        xk : array_like
-            Current transfer-function parameter vector.
-
-        Examples
-        --------
-        >>> t = np.arange(5, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(5), np.zeros(5), t
-        ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> with redirect_stdout(StringIO()):
-        ...     identification._slsqp_callback(
-        ...         np.array([0.1, 0.01, 0.02, 0.01])
-        ...     )
-        >>> identification.opt_iteration
-        1
-        """
-        self.opt_iteration += 1
-        X_str = np.array2string(np.asarray(xk), precision=6, floatmode="fixed")
-        print(
-            f"Iteration {self.opt_iteration:04d} | x_best={X_str} | cost={self.last_cost:.3e}"
-        )
 
     def _identify_de(self):
         """
@@ -557,64 +584,6 @@ class SystemIdentification:
         model_response = response.outputs
         return model, fitness, model_response
 
-    def _identify_slsqp(self):
-        """
-        Identify a transfer function using SLSQP optimization.
-
-        Starts from the parameter vector ``[0.001, 0.001, 0.001, 0.001]``
-        and stores the SciPy optimization result in :attr:`result`.
-
-        Returns
-        -------
-        tuple
-            Identified transfer function and its fitness in percent.
-
-        Examples
-        --------
-        >>> t = np.arange(10, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(10), np.zeros(10), t
-        ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> from types import SimpleNamespace
-        >>> from unittest.mock import patch
-        >>> def fake_minimize(fun, x0, method, callback, options):
-        ...     x = np.array([0.001, 0.001, 0.001, 0.001])
-        ...     return SimpleNamespace(x=x, fun=fun(x))
-        >>> with patch(
-        ...     "ross.bearings.magnetic.system_identification.minimize",
-        ...     fake_minimize,
-        ... ), redirect_stdout(StringIO()):
-        ...     model, fitness, model_output = identification._identify_slsqp()
-        >>> isinstance(model, ct.TransferFunction), isinstance(fitness, float)
-        (True, True)
-        """
-        print("Starting identification using SLSQP...")
-        x0 = np.array([0.001, 0.001, 0.001, 0.001])
-        options = {"maxiter": 2000}
-
-        tic = time.time()
-        self.result = minimize(
-            fun=self._cost,
-            x0=x0,
-            method="SLSQP",
-            callback=self._slsqp_callback,
-            options=options,
-        )
-        toc = time.time()
-
-        print(f"Optimization finished in: {toc - tic:.2f} s")
-        print(f"Best x: {self.result.x} | Best cost: {self.result.fun}")
-        Kp, Tp1, Tp2, Tz = self.result.x
-        s = ct.tf("s")
-        model = Kp * (1 + s * Tz) / ((1 + s * Tp1) * (1 + s * Tp2))
-        response = ct.forced_response(model, T=self.t_ref, U=self.i_ref)
-        fitness = self._fitness(response.outputs)
-        print(f"Best x: {self.result.x} | Fitness: {fitness:.4f}")
-        model_response = response.outputs
-        return model, fitness, model_response
-
     def simulate_closed_loop(self, model, t, d):
         """
         Simulate a plant model in closed loop with the bearing controller.
@@ -669,15 +638,9 @@ class SystemIdentification:
         loop = ct.ss(model) * ct.ss(self.bearing.get_analog_controller())
         closed_loop = -ct.feedback(loop, 1)
         if closed_loop.nstates > 0:
-            A, (scale, _) = matrix_balance(closed_loop.A, permute=False, separate=True)
-            closed_loop = ct.ss(
-                A,
-                closed_loop.B / scale[:, None],
-                closed_loop.C * scale,
-                closed_loop.D,
-            )
+            closed_loop = _balanced_ss(closed_loop)
 
-            poles = np.linalg.eigvals(A)
+            poles = np.linalg.eigvals(closed_loop.A)
             # Tolerance for rounding errors in poles near the origin.
             if np.max(poles.real) > 1e-10 * np.max(np.abs(poles)):
                 warn(
@@ -736,8 +699,8 @@ class SystemIdentification:
         Notes
         -----
         The predicted output is the closed-loop displacement obtained with
-        :meth:`simulate_closed_loop`, whereas ``"de"`` and ``"slsqp"`` return
-        the response forced by the current. Both are compared with ``y_ref``.
+        :meth:`simulate_closed_loop`, whereas ``"de"`` returns the response
+        forced by the current. Both are compared with ``y_ref``.
         The simulation starts from zero initial conditions, so the fitness is
         reduced if the data begin with the system already in motion.
 
@@ -752,9 +715,7 @@ class SystemIdentification:
             "d_ref": self.d_ref,
             "bearing": self.bearing,
         }
-        missing = [name for name, value in required.items() if value is None]
-        if missing:
-            raise ValueError(f"Method 'freq' requires: {', '.join(missing)}.")
+        _check_required_arguments("freq", required)
 
         print("Starting identification using the frequency response...")
         tic = time.time()
@@ -798,6 +759,96 @@ class SystemIdentification:
         )
         return model, fitness, model_response
 
+    def _identify_time(self, n_poles=None, n_zeros=None, **time_tfest_kwargs):
+        """
+        Identify the open-loop plant from closed-loop time-domain data.
+
+        The full record of the current and the displacement is fitted with
+        :func:`ross.bearings.magnetic.time_tfest.time_tfest`. The excitation of
+        the loop is the reference ``r = -C d``, obtained by filtering the sensor
+        disturbance ``d`` with the controller ``C`` from rest. Unstable models are
+        accepted, because the open-loop plant of a magnetic bearing is usually
+        unstable.
+
+        Parameters
+        ----------
+        n_poles, n_zeros : int
+            Number of poles and zeros of the model. Required.
+        **time_tfest_kwargs
+            Additional options of ``time_tfest``, such as ``hold`` and
+            ``init_method``.
+
+        Returns
+        -------
+        tuple
+            Identified transfer function, its time-domain fitness in percent, and
+            the predicted output.
+
+        Raises
+        ------
+        ValueError
+            If a required argument, ``d_ref`` or ``bearing`` is missing.
+
+        Notes
+        -----
+        The record must start at rest and without a mean level, because
+        ``time_tfest`` assumes a zero initial state and does not remove the mean.
+        This matters most for experimental data.
+
+        The predicted output is the closed-loop displacement obtained with
+        :meth:`simulate_closed_loop`, and the fitness compares it with ``y_ref``.
+        The fit result is stored in :attr:`result`.
+
+        Examples
+        --------
+        >>> identification = SystemIdentification(
+        ...     np.zeros(3), np.zeros(3), np.arange(3.0)
+        ... )
+        >>> identification._identify_time()
+        Traceback (most recent call last):
+        ...
+        ValueError: Method 'time' requires: n_poles, n_zeros, d_ref, bearing.
+        """
+        required = {
+            "n_poles": n_poles,
+            "n_zeros": n_zeros,
+            "d_ref": self.d_ref,
+            "bearing": self.bearing,
+        }
+        _check_required_arguments("time", required)
+
+        print("Starting identification using the time response...")
+        tic = time.time()
+
+        controller = self.bearing.get_analog_controller()
+        t = np.asarray(self.t_ref, dtype=float)
+        d = np.asarray(self.d_ref, dtype=float)
+        excitation = np.asarray(
+            ct.forced_response(_balanced_ss(-controller), T=t, U=d).outputs
+        ).ravel()
+
+        self.result = time_tfest(
+            t,
+            self.i_ref,
+            self.y_ref,
+            n_poles,
+            n_zeros,
+            controller=controller,
+            r=excitation,
+            **time_tfest_kwargs,
+        )
+        model = self.result.to_tf()
+        toc = time.time()
+
+        model_response = self.simulate_closed_loop(model, self.t_ref, self.d_ref)
+        fitness = self._fitness(model_response)
+        print(f"Identification finished in: {toc - tic:.2f} s")
+        print(
+            f"Time-domain fit: {self.result.fit_percent:.4f} | "
+            f"Time-domain fitness: {fitness:.4f}"
+        )
+        return model, fitness, model_response
+
     def identify(self, method="de", **kwargs):
         """
         Run a selected system-identification algorithm.
@@ -808,14 +859,15 @@ class SystemIdentification:
         Parameters
         ----------
         method : str, optional
-            Method to use: ``"de"`` for Differential Evolution, ``"slsqp"``
-            for SLSQP optimization, or ``"freq"`` for the frequency-response
-            fit. Defaults to ``"de"``.
+            Method to use: ``"de"`` for Differential Evolution, ``"time"`` for the
+            closed-loop time-response fit, or ``"freq"`` for the
+            frequency-response fit. Defaults to ``"de"``.
         **kwargs
-            Method-specific options. ``"freq"`` requires ``n_poles``,
-            ``n_zeros``, ``min_frequency`` and ``max_frequency`` (in Hz), and
-            accepts the options of ``tfest``. ``"de"`` and ``"slsqp"`` take no
-            options and raise ``TypeError`` if any is given.
+            Method-specific options. ``"time"`` requires ``n_poles`` and
+            ``n_zeros``, and accepts the options of ``time_tfest``. ``"freq"``
+            requires ``n_poles``, ``n_zeros``, ``min_frequency`` and
+            ``max_frequency`` (in Hz), and accepts the options of ``tfest``.
+            ``"de"`` takes no options and raises ``TypeError`` if any is given.
 
         Returns
         -------
@@ -826,8 +878,8 @@ class SystemIdentification:
         Raises
         ------
         ValueError
-            If ``method`` is unknown or an argument required by ``"freq"`` is
-            missing.
+            If ``method`` is unknown or an argument required by ``"time"`` or
+            ``"freq"`` is missing.
 
         Examples
         --------
@@ -837,12 +889,12 @@ class SystemIdentification:
         >>> identification.identify(method="unknown")
         Traceback (most recent call last):
         ...
-        ValueError: Unknown method 'unknown'. Use 'de', 'slsqp' or 'freq'.
+        ValueError: Unknown method 'unknown'. Use 'de', 'time' or 'freq'.
         """
         self.function_call = 0
         identification_methods = {
             "de": self._identify_de,
-            "slsqp": self._identify_slsqp,
+            "time": self._identify_time,
             "freq": self._identify_freq,
         }
 
@@ -850,6 +902,6 @@ class SystemIdentification:
             identify_method = identification_methods[method.lower()]
         except KeyError:
             raise ValueError(
-                f"Unknown method '{method}'. Use 'de', 'slsqp' or 'freq'."
+                f"Unknown method '{method}'. Use 'de', 'time' or 'freq'."
             ) from None
         return identify_method(**kwargs)

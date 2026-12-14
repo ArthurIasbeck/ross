@@ -2,7 +2,7 @@ import time
 
 import numpy as np
 from scipy import signal
-from scipy.linalg import eigh, block_diag
+from scipy.linalg import block_diag, eigh, matrix_balance
 import control as ct
 from copy import deepcopy
 
@@ -379,7 +379,13 @@ class AmbTimeResponse:
 
         tic = time.time()
 
-        sys = signal.lti(self.A_cl, self.B_cl, self.C_cl, self.D_cl)
+        A_bal, (scale, _) = matrix_balance(self.A_cl, permute=False, separate=True)
+        sys = signal.lti(
+            A_bal,
+            self.B_cl / scale[:, None],
+            self.C_cl * scale[None, :],
+            self.D_cl,
+        )
         Phi_T = np.transpose(self.Phi)
         M = self.rotor.M(self.speed)
 
@@ -400,7 +406,7 @@ class AmbTimeResponse:
 
         z_0 = np.block([[x_0], [d_x0], [x_c_0]]).reshape(-1)
 
-        self.t, self.y, _ = signal.lsim(sys, U=u, T=self.t, X0=z_0)
+        self.t, self.y, _ = signal.lsim(sys, U=u, T=self.t, X0=z_0 / scale)
         print(f"Simulation time: {time.time() - tic:.2f} seconds")
 
         mma_dof = 2 * self.n_amb

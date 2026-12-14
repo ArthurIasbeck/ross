@@ -111,7 +111,7 @@ def test_chirp_disturbance_warns_above_nyquist():
 
 @pytest.mark.parametrize(
     "method, expected",
-    [("freq", "chirp"), ("FREQ", "chirp"), ("de", "prbs"), ("slsqp", "prbs")],
+    [("freq", "chirp"), ("FREQ", "chirp"), ("de", "prbs"), ("time", "prbs")],
 )
 def test_ident_disturbance_dispatches_by_method(monkeypatch, method, expected):
     for name in ("chirp", "prbs"):
@@ -233,9 +233,102 @@ def test_freq_requires_arguments(missing):
         identification.identify("freq", **options)
 
 
-@pytest.mark.parametrize("method", ["de", "slsqp"])
+@pytest.mark.parametrize("method", ["de"])
 def test_identify_rejects_options_of_other_methods(method):
     identification = SystemIdentification(np.zeros(3), np.zeros(3), np.arange(3.0))
 
     with pytest.raises(TypeError, match="n_poles"):
         identification.identify(method, n_poles=8)
+
+
+def test_identify_rejects_removed_slsqp_method():
+    identification = SystemIdentification(np.zeros(3), np.zeros(3), np.arange(3.0))
+
+    with pytest.raises(ValueError, match="Unknown method 'slsqp'"):
+        identification.identify("slsqp")
+
+
+def _closed_loop_current(t, d):
+    """Return the bearing current u = -C (y + d) of the closed loop."""
+    current = -ct.feedback(_known_bearing().get_analog_controller(), _known_plant())
+    return ct.forced_response(current, T=t, U=d).outputs
+
+
+@pytest.fixture(scope="module")
+def time_identification():
+    # A fixed seed makes the PRBS, and therefore the test, reproducible.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(system_identification, "rng", np.random.default_rng(0))
+        t, d = get_prbs_ident_disturbance(
+            1e-4,
+            changing_time=0.002,
+            steady_time=0.02,
+            n_steps=500,
+            step_amplitude=10e-6,
+        )
+    identification = SystemIdentification(
+        _closed_loop_current(t, d),
+        _closed_loop_displacement(t, d),
+        t,
+        d_ref=d,
+        bearing=_known_bearing(),
+    )
+    model, fitness, y_model = identification.identify(
+        "time", n_poles=8, n_zeros=5, hold="foh"
+    )
+    return identification, model, fitness, y_model
+
+
+def test_time_recovers_known_plant(time_identification):
+    identification, model, fitness, y_model = time_identification
+    w = 2 * np.pi * np.logspace(0, 3, 300)
+    plant_fr = _known_plant()(1j * w)
+    model_fr = model(1j * w)
+
+    relative_error = np.linalg.norm(model_fr - plant_fr) / np.linalg.norm(plant_fr)
+    assert relative_error < 0.01
+
+    unstable_poles = [pole for pole in model.poles() if pole.real > 0]
+    assert len(unstable_poles) == 1
+    assert_allclose(unstable_poles[0].real, 120.0, rtol=0.005)
+    assert len(model.poles()) == 8
+    assert len(model.zeros()) == 5
+
+    assert fitness > 99
+    assert y_model.shape == identification.y_ref.shape
+
+
+@pytest.mark.parametrize("missing", ["n_poles", "n_zeros", "d_ref", "bearing"])
+def test_time_requires_arguments(missing):
+    t = np.arange(100) * 0.01
+    data = {"d_ref": np.ones(100), "bearing": _known_bearing()}
+    options = {"n_poles": 2, "n_zeros": 0}
+    data.pop(missing, None)
+    options.pop(missing, None)
+    identification = SystemIdentification(np.ones(100), np.ones(100), t, **data)
+
+    with pytest.raises(ValueError, match=missing):
+        identification.identify("time", **options)
+
+
+def test_time_forwards_options_and_excitation(monkeypatch):
+    t = np.arange(200) * 1e-3
+    d = np.sin(2 * np.pi * 5.0 * t)
+    calls = {}
+
+    def fake_time_tfest(t_ref, u, y, n_poles, n_zeros, controller, r, **options):
+        calls.update(n_poles=n_poles, n_zeros=n_zeros, r=r, options=options)
+        return SimpleNamespace(to_tf=lambda: ct.tf([0.0], [1.0, 1.0]), fit_percent=0.0)
+
+    monkeypatch.setattr(system_identification, "time_tfest", fake_time_tfest)
+    bearing = _known_bearing()
+    identification = SystemIdentification(
+        np.zeros(200), np.zeros(200), t, d_ref=d, bearing=bearing
+    )
+    identification.identify("time", n_poles=2, n_zeros=1, hold="foh", init_method="svf")
+
+    expected_r = ct.forced_response(-bearing.get_analog_controller(), T=t, U=d).outputs
+    assert calls["n_poles"] == 2
+    assert calls["n_zeros"] == 1
+    assert calls["options"] == {"hold": "foh", "init_method": "svf"}
+    assert_allclose(calls["r"], expected_r, rtol=1e-7, atol=1e-10)

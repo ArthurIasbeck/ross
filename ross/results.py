@@ -8114,7 +8114,7 @@ class AmbSystemIdentificationResult(Results):
     Parameters
     ----------
     models : dict
-        Identified models. For ``"de"``, ``"slsqp"`` and ``"freq"``, values are
+        Identified models. For ``"de"``, ``"time"`` and ``"freq"``, values are
         :class:`control.TransferFunction` objects. For ``"reduce"``, the
         dictionary must contain ``"original_model"`` and ``"reduced_model"``.
     fits : dict
@@ -8123,7 +8123,7 @@ class AmbSystemIdentificationResult(Results):
         ``fit``.
     method : str
         Identification method used to generate the models. Supported values
-        are ``"de"``, ``"slsqp"``, ``"freq"``, and ``"reduce"``.
+        are ``"de"``, ``"time"``, ``"freq"``, and ``"reduce"``.
     channel_names : list of str, optional
         Names for model input channels. When provided with a square MIMO
         model, these names are used to label current and displacement
@@ -8176,7 +8176,7 @@ class AmbSystemIdentificationResult(Results):
             by the response plot labels. Data-driven fitness values are stored
             in ``fit``.
         method : str
-            Identification method. Supported values are ``"de"``, ``"slsqp"``,
+            Identification method. Supported values are ``"de"``, ``"time"``,
             ``"freq"``, and ``"reduce"``.
         channel_names : list of str, optional
             Optional names for the input channels of a reduced MIMO model.
