@@ -1,13 +1,19 @@
 import time
+from warnings import warn
 
 import control as ct
 import numpy as np
+from scipy.linalg import matrix_balance
 from scipy.optimize import differential_evolution, minimize
+from scipy.signal import chirp
+
+from ross.bearings.magnetic.tfest import tfest
+from ross.utils import compute_freq_resp
 
 rng = np.random.default_rng(int(time.time()))
 
 
-def get_ident_disturbance(
+def get_prbs_ident_disturbance(
     dt,
     changing_time=0.5,
     steady_time=2.0,
@@ -15,7 +21,7 @@ def get_ident_disturbance(
     step_amplitude=50.0,
 ):
     """
-    Generate a random, smoothly varying disturbance signal.
+    Generate a pseudo-random disturbance signal with smooth transitions.
 
     The signal begins with a transient period at zero, followed by randomly
     signed levels. Consecutive levels are connected by a smooth fifth-order
@@ -50,7 +56,7 @@ def get_ident_disturbance(
 
     Examples
     --------
-    >>> t, u = get_ident_disturbance(
+    >>> t, u = get_prbs_ident_disturbance(
     ...     dt=0.01, changing_time=0.2, steady_time=0.5, n_steps=2
     ... )
     >>> t.shape == u.shape
@@ -98,87 +104,118 @@ def get_ident_disturbance(
     return t, u
 
 
-def simulate_with_optimal_x0(A, B, t_ref, i_ref, y_ref):
+def get_chirp_ident_disturbance(dt, duration, amplitude, min_frequency, max_frequency):
     """
-    Estimate initial conditions for a discrete state-space model.
+    Generate a logarithmic chirp disturbance signal.
 
-    Computes the forced response and the two free responses associated with
-    the unit initial states. The initial state that minimizes the least-
-    squares displacement error is then estimated from these responses. The
-    returned trajectory is the forced trajectory simulated from a zero
-    initial state; the estimated initial state is returned separately.
+    The signal starts at zero and sweeps from ``min_frequency`` to
+    ``max_frequency`` with constant amplitude.
 
     Parameters
     ----------
-    A : ndarray
-        Discrete-time state matrix with shape ``(2, 2)``.
-    B : ndarray
-        Discrete-time input matrix compatible with a scalar input.
-    t_ref : array_like
-        Reference time vector. Its length determines the number of samples.
-    i_ref : array_like
-        Reference input data (current), with one value per time sample.
-    y_ref : array_like
-        Reference output data (displacement), with one value per time sample.
+    dt : float
+        Sampling interval in seconds. Must be positive.
+    duration : float
+        Signal duration in seconds. Must be positive.
+    amplitude : float
+        Chirp amplitude.
+    min_frequency : float
+        Initial frequency in Hz. Must be positive.
+    max_frequency : float
+        Final frequency in Hz. Must be greater than ``min_frequency``. A
+        warning is issued if it exceeds the Nyquist frequency.
 
     Returns
     -------
-    x_pred : ndarray
-        State trajectory obtained by applying ``i_ref`` with a zero initial
-        state.
-    x0_opt : ndarray
-        Initial state vector that minimizes the least-squares displacement
-        error for the reference data.
+    t : ndarray
+        Time vector in seconds.
+    u : ndarray
+        Disturbance values sampled at the times in ``t``.
+
+    Raises
+    ------
+    ValueError
+        If ``dt``, ``duration`` or the frequency range is invalid.
 
     Examples
     --------
-    >>> A = np.array([[1.0, 0.1], [0.0, 1.0]])
-    >>> B = np.array([[0.0], [0.1]])
-    >>> t = np.arange(4, dtype=float) * 0.1
-    >>> current = np.zeros(t.size)
-    >>> displacement = np.zeros(t.size)
-    >>> x_pred, x0_opt = simulate_with_optimal_x0(
-    ...     A, B, t, current, displacement
+    >>> t, u = get_chirp_ident_disturbance(
+    ...     dt=0.001, duration=2.0, amplitude=1e-5, min_frequency=1, max_frequency=100
     ... )
-    >>> x_pred.shape, x0_opt.shape
-    ((4, 2), (2,))
+    >>> t.size, u.size
+    (2001, 2001)
     """
-    N = t_ref.size
+    if dt <= 0:
+        raise ValueError("'dt' must be positive.")
+    if duration <= 0:
+        raise ValueError("'duration' must be positive.")
+    if not 0 < min_frequency < max_frequency:
+        raise ValueError(
+            "The chirp frequencies must satisfy 0 < min_frequency < max_frequency."
+        )
+    nyquist_frequency = 1 / (2 * dt)
+    if max_frequency > nyquist_frequency:
+        warn(
+            f"The chirp maximum frequency ({max_frequency:g} Hz) exceeds the Nyquist "
+            f"frequency ({nyquist_frequency:g} Hz). Reduce it or decrease dt."
+        )
 
-    x_forced = np.zeros((N, 2))
-    for k in range(N - 1):
-        u_k = np.array([i_ref[k]])
-        x_forced[k + 1, :] = (A @ x_forced[k, :].T + B @ u_k).flatten()
+    t = dt * np.arange(round(duration / dt) + 1)
+    u = amplitude * chirp(
+        t,
+        f0=min_frequency,
+        f1=max_frequency,
+        t1=float(t[-1]),
+        method="logarithmic",
+        phi=-90,
+    )
 
-    x_free1 = np.zeros((N, 2))
-    x_free1[0, :] = np.array([1, 0])
-    for k in range(N - 1):
-        x_free1[k + 1, :] = (A @ x_free1[k, :].T).flatten()
+    return t, u
 
-    x_free2 = np.zeros((N, 2))
-    x_free2[0, :] = np.array([0, 1])
-    for k in range(N - 1):
-        x_free2[k + 1, :] = (A @ x_free2[k, :].T).flatten()
 
-    M = np.column_stack((x_free1[:, 0], x_free2[:, 0]))
-    b = y_ref - x_forced[:, 0]
+def get_ident_disturbance(dt, method, **kwargs):
+    """
+    Generate the identification disturbance required by a method.
 
-    x0_opt, _, _, _ = np.linalg.lstsq(M, b, rcond=None)
+    Parameters
+    ----------
+    dt : float
+        Sampling interval in seconds.
+    method : str
+        Identification method. ``"freq"`` uses a logarithmic chirp, and any
+        other method uses the pseudo-random signal.
+    **kwargs
+        Arguments of :func:`get_chirp_ident_disturbance` or
+        :func:`get_prbs_ident_disturbance`.
 
-    x_pred = np.zeros((N, 2))
-    x_pred[0, :] = np.array([0, 0])
+    Returns
+    -------
+    t : ndarray
+        Time vector in seconds.
+    u : ndarray
+        Disturbance values sampled at the times in ``t``.
 
-    for k in range(N - 1):
-        x_k = x_pred[k, :]
-        u_k = np.array([i_ref[k]])
-        x_pred[k + 1, :] = (A @ x_k.T + B @ u_k).flatten()
-
-    return x_pred, x0_opt
+    Examples
+    --------
+    >>> t, u = get_ident_disturbance(
+    ...     0.001,
+    ...     "freq",
+    ...     duration=1.0,
+    ...     amplitude=1e-5,
+    ...     min_frequency=1,
+    ...     max_frequency=100,
+    ... )
+    >>> t.size
+    1001
+    """
+    if method.lower() == "freq":
+        return get_chirp_ident_disturbance(dt, **kwargs)
+    return get_prbs_ident_disturbance(dt, **kwargs)
 
 
 class SystemIdentification:
     """
-    Identify second-order dynamic systems from input and output data.
+    Identify dynamic systems from input and output data.
 
     The class supports three identification algorithms:
 
@@ -186,8 +223,8 @@ class SystemIdentification:
       parameters.
     - ``"slsqp"``: SLSQP (Sequential Least Squares Programming)
       optimization of transfer-function parameters.
-    - ``"ss"``: Multistep ordinary least squares identification of a
-      discrete state-space model.
+    - ``"freq"``: fit of a transfer function of chosen order to the open-loop
+      frequency response recovered from closed-loop data.
 
     Parameters
     ----------
@@ -197,6 +234,13 @@ class SystemIdentification:
         Reference output data, such as the measured displacement.
     t_ref : array_like
         Reference time vector corresponding to ``i_ref`` and ``y_ref``.
+    d_ref : array_like, optional
+        Disturbance added to the measured displacement (sensor disturbance).
+        Required only by ``"freq"``.
+    bearing : ross.MagneticBearingElement, optional
+        Magnetic bearing of the identified axis. Its
+        ``get_analog_controller()`` method provides the controller. Required
+        only by ``"freq"``.
 
     Examples
     --------
@@ -206,7 +250,7 @@ class SystemIdentification:
     >>> identification = SystemIdentification(current, displacement, t)
     """
 
-    def __init__(self, i_ref, y_ref, t_ref):
+    def __init__(self, i_ref, y_ref, t_ref, d_ref=None, bearing=None):
         """
         Initialize a system-identification object.
 
@@ -218,13 +262,17 @@ class SystemIdentification:
             Reference output data, such as the measured displacement.
         t_ref : array_like
             Reference time vector corresponding to ``i_ref`` and ``y_ref``.
+        d_ref : array_like, optional
+            Sensor disturbance applied during the experiment. Required only by
+            the ``"freq"`` method.
+        bearing : ross.MagneticBearingElement, optional
+            Magnetic bearing of the identified axis, which provides the
+            controller. Required only by the ``"freq"`` method.
 
         Notes
         -----
         The reference arrays are stored as provided and are used by all
-        identification methods. They must have compatible lengths, and
-        ``t_ref`` must contain sufficiently regular samples for the discrete
-        state-space method.
+        identification methods. They must have compatible lengths.
 
         Examples
         --------
@@ -236,6 +284,10 @@ class SystemIdentification:
         self.i_ref = i_ref  # Reference input data (current)
         self.y_ref = y_ref  # Reference output data (displacement)
         self.t_ref = t_ref  # Reference time vector
+        self.d_ref = d_ref  # Sensor disturbance, used only by "freq"
+        self.bearing = bearing  # Controller source, used only by "freq"
+
+        self.freq_data = None  # Frequency responses computed by "freq"
 
         self.function_call = 0  # Counter for cost function calls
 
@@ -246,11 +298,6 @@ class SystemIdentification:
         self.atol = 1e-8  # Absolute tolerance for convergence (normalized cost)
 
         self.opt_iteration = 0  # Iteration counter for SLSQP
-
-        self.p = 150  # Window size for State-Space identification
-        self.v_ref = None  # Reference output derivative
-        self.A = None  # Identified State-Space A matrix
-        self.B = None  # Identified State-Space B matrix
 
     def _fitness(self, y_pred):
         """Calculate the model fitness against the reference output.
@@ -438,39 +485,6 @@ class SystemIdentification:
             f"Iteration {self.opt_iteration:04d} | x_best={X_str} | cost={self.last_cost:.3e}"
         )
 
-    def _simulate_with_optimal_x0(self, A, B):
-        """
-        Estimate initial conditions for the identified state-space model.
-
-        Delegates to :func:`simulate_with_optimal_x0` using this object's
-        reference data.
-
-        Parameters
-        ----------
-        A : ndarray
-            Discrete-time state matrix.
-        B : ndarray
-            Discrete-time input matrix.
-
-        Returns
-        -------
-        x_pred : ndarray
-            State trajectory simulated from a zero initial state.
-        x0_opt : ndarray
-            Initial state vector estimated from the reference output.
-
-        Examples
-        --------
-        >>> t = np.arange(4, dtype=float) * 0.1
-        >>> identification = SystemIdentification(
-        ...     np.zeros(4), np.zeros(4), t
-        ... )
-        >>> x_pred, x0_opt = identification._simulate_with_optimal_x0(
-        ...     np.eye(2), np.zeros((2, 1))
-        ... )
-        """
-        return simulate_with_optimal_x0(A, B, self.t_ref, self.i_ref, self.y_ref)
-
     def _identify_de(self):
         """
         Identify a transfer function using Differential Evolution.
@@ -601,131 +615,188 @@ class SystemIdentification:
         model_response = response.outputs
         return model, fitness, model_response
 
-    def _identify_ss(self, p_values):
+    def simulate_closed_loop(self, model, t, d):
         """
-        Identify a discrete state-space model using multistep OLS.
+        Simulate a plant model in closed loop with the bearing controller.
 
-        For each candidate memory length ``p``, estimates the state transition
-        and input matrices from the reference displacement, its time
-        derivative, and a window of input samples. The candidate with the
-        lowest displacement error is selected.
+        The disturbance is added to the measured displacement, so the
+        controller output is ``u = -C (y + d)`` and the displacement is
+        ``y = -G C / (1 + G C) d``. The closed loop is simulated because the
+        open-loop plant of a magnetic bearing is usually unstable. The
+        simulation starts from zero initial conditions.
 
         Parameters
         ----------
-        p_values : int or iterable of int
-            Positive candidate input-window lengths. Values greater than or
-            equal to the number of samples are ignored.
+        model : control.TransferFunction or control.StateSpace
+            Open-loop plant model, from current to displacement.
+        t : array_like
+            Evenly spaced time vector in seconds.
+        d : array_like
+            Sensor disturbance at the times in ``t``.
 
         Returns
         -------
-        tuple
-            Identified discrete-time state-space model and its fitness in
-            percent. The model output is the first state component,
-            corresponding to displacement.
+        y : ndarray
+            Simulated displacement.
 
         Raises
         ------
         ValueError
-            If ``p_values`` is empty, contains a non-positive or noninteger
-            value, or contains no value smaller than the data length.
+            If no bearing was given at initialization.
 
-        Notes
+        Warns
         -----
-        The selected matrices are also stored in :attr:`A`, :attr:`B`, and
-        :attr:`p`; the numerical derivative of the reference output is stored
-        in :attr:`v_ref`.
+        UserWarning
+            If the closed loop is unstable, in which case the response
+            diverges.
 
         Examples
         --------
-        >>> t = np.arange(20, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(20), np.zeros(20), t
-        ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> with redirect_stdout(StringIO()):
-        ...     model, fitness, model_output = identification._identify_ss([2])
-        >>> isinstance(model, ct.StateSpace), isinstance(fitness, float)
-        (True, True)
+        >>> from types import SimpleNamespace
+        >>> bearing = SimpleNamespace(get_analog_controller=lambda: ct.tf([3.0], [1.0]))
+        >>> t = np.arange(0, 10, 0.01)
+        >>> identification = SystemIdentification(None, None, t, bearing=bearing)
+        >>> plant = ct.tf([1.0], [1.0, -1.0])
+        >>> y = identification.simulate_closed_loop(plant, t, np.ones(t.size))
+        >>> bool(np.isclose(y[-1], -1.5))
+        True
         """
-        if np.isscalar(p_values):
-            p_values = [p_values]
-        else:
-            p_values = list(p_values)
+        if self.bearing is None:
+            raise ValueError("'bearing' is required to simulate the closed loop.")
 
-        if not p_values:
-            raise ValueError("'p' must contain at least one positive integer.")
-        if any(
-            isinstance(p_value, (bool, np.bool_))
-            or not isinstance(p_value, (int, np.integer))
-            or p_value <= 0
-            for p_value in p_values
-        ):
-            raise ValueError("'p' must contain only positive integers.")
+        # State space avoids the loss of precision of polynomial products. The
+        # balancing handles the large coefficient spread of high-order models.
+        loop = ct.ss(model) * ct.ss(self.bearing.get_analog_controller())
+        closed_loop = -ct.feedback(loop, 1)
+        if closed_loop.nstates > 0:
+            A, (scale, _) = matrix_balance(closed_loop.A, permute=False, separate=True)
+            closed_loop = ct.ss(
+                A,
+                closed_loop.B / scale[:, None],
+                closed_loop.C * scale,
+                closed_loop.D,
+            )
 
-        print(
-            f"Starting identification using State-Space (Multi-step OLS, p={p_values})..."
-        )
+            poles = np.linalg.eigvals(A)
+            # Tolerance for rounding errors in poles near the origin.
+            if np.max(poles.real) > 1e-10 * np.max(np.abs(poles)):
+                warn(
+                    "The closed loop with the identified model is unstable. Its time "
+                    "response diverges and the time-domain fitness is meaningless."
+                )
+
+        response = ct.forced_response(closed_loop, T=t, U=d, return_states=False)
+        return np.asarray(response.outputs)
+
+    def _identify_freq(
+        self,
+        n_poles=None,
+        n_zeros=None,
+        min_frequency=None,
+        max_frequency=None,
+        **tfest_kwargs,
+    ):
+        """
+        Identify the open-loop plant from closed-loop frequency-response data.
+
+        The closed-loop response ``T = Y / D`` between the sensor disturbance
+        and the displacement is converted to the open-loop plant with the known
+        controller ``C``:
+
+            G = -T / (C (1 + T))
+
+        A transfer function is then fitted to ``G`` with
+        :func:`ross.bearings.magnetic.tfest.tfest`. Unstable models are
+        accepted, because the open-loop plant of a magnetic bearing is usually
+        unstable.
+
+        Parameters
+        ----------
+        n_poles, n_zeros : int
+            Number of poles and zeros of the model. Required.
+        min_frequency, max_frequency : float
+            Frequency range, in Hz, excited by the disturbance. Required. Only
+            the data within this range are used by the fit.
+        **tfest_kwargs
+            Additional options of ``tfest``. When ``input_delay`` is given,
+            the returned model does not contain the delay.
+
+        Returns
+        -------
+        tuple
+            Identified transfer function, its time-domain fitness in percent,
+            and the predicted output.
+
+        Raises
+        ------
+        ValueError
+            If a required argument, ``d_ref`` or ``bearing`` is missing, or if
+            there are no data in the frequency range.
+
+        Notes
+        -----
+        The predicted output is the closed-loop displacement obtained with
+        :meth:`simulate_closed_loop`, whereas ``"de"`` and ``"slsqp"`` return
+        the response forced by the current. Both are compared with ``y_ref``.
+        The simulation starts from zero initial conditions, so the fitness is
+        reduced if the data begin with the system already in motion.
+
+        The frequency responses are stored in :attr:`freq_data` and the fit
+        result in :attr:`result`.
+        """
+        required = {
+            "n_poles": n_poles,
+            "n_zeros": n_zeros,
+            "min_frequency": min_frequency,
+            "max_frequency": max_frequency,
+            "d_ref": self.d_ref,
+            "bearing": self.bearing,
+        }
+        missing = [name for name, value in required.items() if value is None]
+        if missing:
+            raise ValueError(f"Method 'freq' requires: {', '.join(missing)}.")
+
+        print("Starting identification using the frequency response...")
         tic = time.time()
-        self.v_ref = np.gradient(self.y_ref, self.t_ref)
-        N = self.t_ref.size
-        best_cost = np.inf
-        best_p = None
-        best_A = None
-        best_B = None
-        best_y_pred = None
 
-        for p in p_values:
-            if p >= N:
-                continue
+        f, _, _, closed_loop_fr, _ = compute_freq_resp(
+            np.asarray(self.t_ref), np.asarray(self.y_ref), np.asarray(self.d_ref)
+        )
+        # Outside the excited range the response is only numerical noise.
+        in_range = (f > 0) & (f >= min_frequency) & (f <= max_frequency)
+        if not np.any(in_range):
+            raise ValueError(
+                f"There are no data between {min_frequency} and {max_frequency} Hz."
+            )
+        f = f[in_range]
+        closed_loop_fr = closed_loop_fr[in_range]
+        w = 2 * np.pi * f
 
-            Y_X = np.zeros((N - p, 2))
-            Phi_X = np.zeros((N - p, 2 + p))
-            for k in range(N - p):
-                Y_X[k, :] = np.array([self.y_ref[k + p], self.v_ref[k + p]])
-                x_k = [self.y_ref[k], self.v_ref[k]]
-                u_window = self.i_ref[k : k + p].tolist()
-                Phi_X[k, :] = np.array(x_k + u_window)
+        magnitude, phase, _ = ct.frequency_response(
+            self.bearing.get_analog_controller(), w
+        )
+        controller_fr = np.atleast_1d(np.squeeze(magnitude * np.exp(1j * phase)))
+        open_loop_fr = -closed_loop_fr / (controller_fr * (1 + closed_loop_fr))
 
-            Theta_X, _, _, _ = np.linalg.lstsq(Phi_X, Y_X, rcond=None)
-            Theta_X_T = np.transpose(Theta_X)
-            H_blocks = []
-            for i in range(p):
-                col_idx = 2 + p - 1 - i
-                H_i = Theta_X_T[:, col_idx : col_idx + 1]
-                H_blocks.append(H_i)
+        self.freq_data = {
+            "f": f,
+            "closed_loop_fr": closed_loop_fr,
+            "controller_fr": controller_fr,
+            "open_loop_fr": open_loop_fr,
+        }
 
-            B = H_blocks[0]
-            M_left = np.hstack(H_blocks[:-1])
-            M_right = np.hstack(H_blocks[1:])
-            A = M_right @ np.linalg.pinv(M_left)
-            x_pred, _ = self._simulate_with_optimal_x0(A, B)
-            cost = 0.5 * np.sum((x_pred[:, 0] - self.y_ref) ** 2)
-            print(f"p = {p} | cost = {cost:.4g}")
-
-            if cost < best_cost:
-                best_cost = cost
-                best_p = p
-                best_A = A
-                best_B = B
-                best_y_pred = x_pred[:, 0]
-
-        if best_p is None:
-            raise ValueError("All values in 'p' must be smaller than the data length.")
-
-        self.p = best_p
-        self.A = best_A
-        self.B = best_B
+        self.result = tfest(w, open_loop_fr, n_poles, n_zeros, **tfest_kwargs)
+        model = self.result.to_tf()
         toc = time.time()
-        print(f"State-Space identification finished in: {toc - tic:.2f} s")
-        print(f"Identification finished. Best p = {self.p} with cost = {best_cost:.4f}")
-        fitness = self._fitness(best_y_pred)
-        print(f"Identification fitness: {fitness:.4f}")
 
-        dt = self.t_ref[1] - self.t_ref[0]
-        C = np.array([[1, 0]])
-        D = np.array([[0]])
-        return ct.ss(self.A, self.B, C, D, dt=dt), fitness, best_y_pred
+        model_response = self.simulate_closed_loop(model, self.t_ref, self.d_ref)
+        fitness = self._fitness(model_response)
+        print(f"Identification finished in: {toc - tic:.2f} s")
+        print(
+            f"Frequency-domain fit: {self.result.fit_percent:.4f} | "
+            f"Time-domain fitness: {fitness:.4f}"
+        )
+        return model, fitness, model_response
 
     def identify(self, method="de", **kwargs):
         """
@@ -738,12 +809,13 @@ class SystemIdentification:
         ----------
         method : str, optional
             Method to use: ``"de"`` for Differential Evolution, ``"slsqp"``
-            for SLSQP optimization, or ``"ss"`` for state-space
-            identification. Defaults to ``"de"``.
+            for SLSQP optimization, or ``"freq"`` for the frequency-response
+            fit. Defaults to ``"de"``.
         **kwargs
-            Additional method-specific options. For ``method="ss"``, ``p``
-            may be an integer or iterable of candidate input-window lengths;
-            it defaults to ``20``.
+            Method-specific options. ``"freq"`` requires ``n_poles``,
+            ``n_zeros``, ``min_frequency`` and ``max_frequency`` (in Hz), and
+            accepts the options of ``tfest``. ``"de"`` and ``"slsqp"`` take no
+            options and raise ``TypeError`` if any is given.
 
         Returns
         -------
@@ -754,35 +826,30 @@ class SystemIdentification:
         Raises
         ------
         ValueError
-            If ``method`` is not one of ``"de"``, ``"slsqp"``, or ``"ss"``.
+            If ``method`` is unknown or an argument required by ``"freq"`` is
+            missing.
 
         Examples
         --------
-        >>> t = np.arange(20, dtype=float) * 0.01
         >>> identification = SystemIdentification(
-        ...     np.zeros(20), np.zeros(20), t
+        ...     np.zeros(3), np.zeros(3), np.arange(3.0)
         ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> with redirect_stdout(StringIO()):
-        ...     model, fitness, model_output = identification.identify(
-        ...         method="ss", p=[2]
-        ...     )
-        >>> (isinstance(model, ct.StateSpace), isinstance(fitness, float),
-        ...  model_output.shape)
-        (True, True, (20,))
+        >>> identification.identify(method="unknown")
+        Traceback (most recent call last):
+        ...
+        ValueError: Unknown method 'unknown'. Use 'de', 'slsqp' or 'freq'.
         """
         self.function_call = 0
         identification_methods = {
             "de": self._identify_de,
             "slsqp": self._identify_slsqp,
-            "ss": lambda: self._identify_ss(kwargs.get("p", 20)),
+            "freq": self._identify_freq,
         }
 
         try:
             identify_method = identification_methods[method.lower()]
         except KeyError:
             raise ValueError(
-                f"Unknown method '{method}'. Use 'de', 'slsqp' or 'ss'."
+                f"Unknown method '{method}'. Use 'de', 'slsqp' or 'freq'."
             ) from None
-        return identify_method()
+        return identify_method(**kwargs)

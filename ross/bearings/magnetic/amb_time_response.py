@@ -310,10 +310,13 @@ class AmbTimeResponse:
             ]
         )
 
+        # The sensor disturbance d is added to the measured displacement, so the
+        # controller output is u = C_c x_c - D_c (y + d). The feedthrough D_c
+        # therefore also carries d into the force and the current.
         self.B_cl = np.block(
             [
                 [zeros(m, n_c), zeros(m, N)],
-                [zeros(m, n_c), M_m_inv @ Phi_T],
+                [-M_m_inv @ Phi_T @ phi @ R_T @ K_i @ D_c, M_m_inv @ Phi_T],
                 [-B_c @ R @ phi_t @ phi @ R_T, zeros(n, N)],
             ]
         )
@@ -337,9 +340,9 @@ class AmbTimeResponse:
                 [zeros(N, n_c), zeros(N, N)],
                 [zeros(n_c, n_c), zeros(n_c, N)],
                 [zeros(n_c, n_c), zeros(n_c, N)],
-                [zeros(n_c, n_c), zeros(n_c, N)],
-                [zeros(n_c, n_c), zeros(n_c, N)],
-                [zeros(n_c, n_c), zeros(n_c, N)],
+                [-R_T @ K_i @ D_c, zeros(n_c, N)],
+                [-K_i @ D_c, zeros(n_c, N)],
+                [-D_c, zeros(n_c, N)],
             ]
         )
 

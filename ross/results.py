@@ -8107,24 +8107,23 @@ class AmbSystemIdentificationResult(Results):
 
     This class stores the models identified from current and displacement
     reference data, their fitness values, and the disturbances used during the
-    identification. It supports plotting results from transfer-function and
-    state-space identification methods, as well as comparing an original
-    model with a reduced model.
+    identification. It supports plotting results from transfer-function
+    identification methods, as well as comparing an original model with a
+    reduced model.
 
     Parameters
     ----------
     models : dict
-        Identified models. For ``"de"`` and ``"slsqp"``, values are
-        :class:`control.TransferFunction` objects. For ``"ss"``, values are
-        :class:`control.StateSpace` objects. For ``"reduce"``, the dictionary
-        must contain ``"original_model"`` and ``"reduced_model"``.
+        Identified models. For ``"de"``, ``"slsqp"`` and ``"freq"``, values are
+        :class:`control.TransferFunction` objects. For ``"reduce"``, the
+        dictionary must contain ``"original_model"`` and ``"reduced_model"``.
     fits : dict
         For ``method="reduce"``, frequency-response fitness values indexed
         by the response plot labels. Data-driven fitness values are stored in
         ``fit``.
     method : str
         Identification method used to generate the models. Supported values
-        are ``"de"``, ``"slsqp"``, ``"ss"``, and ``"reduce"``.
+        are ``"de"``, ``"slsqp"``, ``"freq"``, and ``"reduce"``.
     channel_names : list of str, optional
         Names for model input channels. When provided with a square MIMO
         model, these names are used to label current and displacement
@@ -8178,7 +8177,7 @@ class AmbSystemIdentificationResult(Results):
             in ``fit``.
         method : str
             Identification method. Supported values are ``"de"``, ``"slsqp"``,
-            ``"ss"``, and ``"reduce"``.
+            ``"freq"``, and ``"reduce"``.
         channel_names : list of str, optional
             Optional names for the input channels of a reduced MIMO model.
         fit : dict, optional
