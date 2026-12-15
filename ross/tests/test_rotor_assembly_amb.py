@@ -69,36 +69,9 @@ def test_amb_frequency_response_fitness_uses_complex_vector_norm():
 def test_system_identification_identify_propagates_model_and_fitness(monkeypatch):
     identification = SystemIdentification(np.zeros(3), np.ones(3), np.arange(3.0))
     expected = (object(), 42.0, np.ones(3))
-    monkeypatch.setattr(identification, "_identify_de", lambda: expected)
+    monkeypatch.setattr(identification, "_identify_time", lambda: expected)
 
-    assert identification.identify(method="de") == expected
-
-
-def test_system_identification_de_returns_model_fitness_and_output(monkeypatch):
-    from types import SimpleNamespace
-
-    import ross.bearings.magnetic.system_identification as system_identification
-
-    t_ref = np.arange(10, dtype=float) * 0.01
-    identification = SystemIdentification(
-        np.zeros(t_ref.size), np.zeros(t_ref.size), t_ref
-    )
-    x = np.array([0.001, 0.001, 0.001, 0.001])
-
-    def fake_differential_evolution(func, bounds, callback, **kwargs):
-        return SimpleNamespace(x=x, fun=func(x), message="")
-
-    monkeypatch.setattr(
-        system_identification,
-        "differential_evolution",
-        fake_differential_evolution,
-    )
-
-    model, fitness, model_output = identification._identify_de()
-
-    assert isinstance(model, ct.TransferFunction)
-    assert isinstance(fitness, float)
-    assert model_output.shape == t_ref.shape
+    assert identification.identify(method="time") == expected
 
 
 def test_run_time_response_amb_values():
@@ -544,8 +517,12 @@ def test_run_amb_system_identification(monkeypatch):
         for axis in ("v", "w")
     }
 
+    calls = _fake_identification_workflow(monkeypatch, rotor)
+
     result = rotor.run_amb_system_identification(
-        "de",
+        "time",
+        n_poles=2,
+        n_zeros=1,
         dt=0.1,
         speed=0,
         time_to_converge=None,
@@ -556,7 +533,9 @@ def test_run_amb_system_identification(monkeypatch):
     )
 
     assert isinstance(result, AmbSystemIdentificationResult)
-    assert result.method == "de"
+    assert result.method == "time"
+    assert {method for method, _ in calls["identify"]} == {"time"}
+    assert len(calls["identify"]) == len(expected_keys)
     assert set(result.models) == expected_keys
     assert set(result.time_data) == expected_keys
     assert set(result.frequency_data) == expected_keys
@@ -750,7 +729,11 @@ def test_amb_tf_identification_generates_configurable_chirp(monkeypatch):
     )
 
     identification.run_amb_system_identification(
-        "de",
+        "time",
+        n_poles=2,
+        n_zeros=1,
+        dt=1.0,
+        disturbance_chirp_duration=4.0,
         time_to_converge=None,
         disturbance_chirp_amplitude=2e-5,
         disturbance_chirp_min_frequency=0.2,
@@ -812,13 +795,15 @@ def test_amb_tf_identification_chirp_uses_default_parameters(monkeypatch):
         lambda t, **kwargs: chirp_calls.append((t.copy(), kwargs)) or np.ones_like(t),
     )
 
-    identification.run_amb_system_identification("de", time_to_converge=None)
+    identification.run_amb_system_identification(
+        "time", n_poles=2, n_zeros=1, dt=1.0, time_to_converge=None
+    )
 
     assert len(chirp_calls) == 2
     assert chirp_calls[0][1] == {
         "f0": 1.0,
         "f1": 1000,
-        "t1": 3.0,
+        "t1": 29.0,
         "method": "logarithmic",
         "phi": -90,
     }
@@ -956,7 +941,7 @@ def test_amb_freq_identification_workflow(monkeypatch):
 
 @pytest.mark.parametrize(
     "method, changing_time, steady_time",
-    [("freq", 0.02, 0.1), ("time", 0.02, 0.1), ("de", 0.5, 5)],
+    [("freq", 0.02, 0.1), ("time", 0.02, 0.1)],
 )
 def test_amb_identification_prbs_defaults(
     monkeypatch, method, changing_time, steady_time
@@ -1146,7 +1131,7 @@ def test_amb_system_identification_plot_time_data():
     result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         fit={"time": {"test": 91.25, "other": 82.5}, "freq": {}},
         time_data={
             "test": {
@@ -1183,7 +1168,7 @@ def test_amb_system_identification_plot_frequency_data():
     result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         fit={"time": {}, "freq": {"test": 76.5, "other": 63.25}},
         frequency_data={
             "test": {
@@ -1233,7 +1218,7 @@ def test_amb_system_identification_plot_frequency_response():
     result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         frequency_response={
             "input": {
                 "outputs": {
@@ -1281,7 +1266,7 @@ def test_amb_system_identification_plot_frequency_response_missing_input_key():
     result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         frequency_response={"available input": {"outputs": {}}},
     )
 
@@ -1295,7 +1280,7 @@ def test_amb_system_identification_plot_frequency_data_unwraps_phase():
     result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         frequency_data={
             "test": {
                 "f": np.array([0.0, 0.5, 1.0, 2.0, 3.0, 4.0]),
@@ -1323,7 +1308,7 @@ def test_amb_system_identification_plot_omits_missing_fitness():
     time_result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         fit={"time": {}, "freq": {}},
         time_data={
             "test": {
@@ -1338,7 +1323,7 @@ def test_amb_system_identification_plot_omits_missing_fitness():
     frequency_result = AmbSystemIdentificationResult(
         models={},
         fits={},
-        method="de",
+        method="time",
         fit={"time": {}, "freq": {}},
         frequency_data={
             "test": {

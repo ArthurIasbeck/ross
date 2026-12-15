@@ -4,7 +4,6 @@ from warnings import warn
 import control as ct
 import numpy as np
 from scipy.linalg import matrix_balance
-from scipy.optimize import differential_evolution
 from scipy.signal import chirp
 
 from ross.bearings.magnetic.tfest import tfest
@@ -282,10 +281,8 @@ class SystemIdentification:
     """
     Identify dynamic systems from input and output data.
 
-    The class supports three identification algorithms:
+    The class supports two identification algorithms:
 
-    - ``"de"``: Differential Evolution optimization of transfer-function
-      parameters.
     - ``"time"``: fit of a transfer function to the closed-loop time response,
       with ``time_tfest``.
     - ``"freq"``: fit of a transfer function of chosen order to the open-loop
@@ -354,12 +351,7 @@ class SystemIdentification:
 
         self.freq_data = None  # Frequency responses computed by "freq"
 
-        self.function_call = 0  # Counter for cost function calls
-
         self.result = None  # Result object from the optimization
-
-        self.de_generation = 0  # Current generation counter for DE
-        self.atol = 1e-8  # Absolute tolerance for convergence (normalized cost)
 
     def _fitness(self, y_pred):
         """Calculate the model fitness against the reference output.
@@ -403,186 +395,6 @@ class SystemIdentification:
         if reference_norm == 0:
             return 0.0
         return float(100 * (1 - np.linalg.norm(y_ref - y_pred) / reference_norm))
-
-    def _cost(self, X):
-        """
-        Evaluate the transfer-function identification objective.
-
-        The objective is the sum of squared errors between the reference
-        output and the forced response of a second-order transfer function,
-        normalized by the energy of the mean-removed reference output. The
-        normalization makes the cost independent of the signal scale (AMB
-        displacements are typically of order 1e-11 m), so that the absolute
-        tolerances of the optimizers are meaningful. A cost of 0 is a perfect
-        fit, and the fitness in percent equals ``100 * (1 - sqrt(cost))``.
-        If the reference output is constant, the sum of squared errors is not
-        normalized. Transfer functions with an unstable pole are rejected.
-
-        Parameters
-        ----------
-        X : array_like
-            Transfer-function parameters in the order ``[Kp, Tp1, Tp2, Tz]``.
-
-        Returns
-        -------
-        cost : float
-            Objective value. Returns ``np.inf`` if any pole is unstable.
-
-        Notes
-        -----
-        :attr:`function_call` is incremented on each invocation.
-
-        Examples
-        --------
-        >>> t = np.arange(5, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(5), np.zeros(5), t
-        ... )
-        >>> cost = identification._cost([0.1, 0.01, 0.02, 0.01])
-        >>> bool(np.isfinite(np.asarray(cost)).all())
-        True
-        """
-        self.function_call += 1
-
-        # X: [Kp, Tp1, Tp2, Tz]
-        Kp, Tp1, Tp2, Tz = X[0], X[1], X[2], X[3]
-
-        s = ct.tf("s")
-        G = Kp * (1 + s * Tz) / ((1 + s * Tp1) * (1 + s * Tp2))
-        poles = ct.poles(G)
-
-        if np.any(poles > 0):
-            cost = np.inf
-        else:
-            response = ct.forced_response(G, T=self.t_ref, U=self.i_ref)
-            y = response.outputs
-
-            y_ref = np.asarray(self.y_ref)
-            err = y - y_ref
-            reference_energy = np.sum((y_ref - np.mean(y_ref)) ** 2)
-            if reference_energy == 0:
-                reference_energy = 1.0
-            cost = np.sum(err**2) / reference_energy
-
-        return cost
-
-    def _de_callback(self, xk, convergence):
-        """
-        Report progress during Differential Evolution.
-
-        This callback is passed to :func:`scipy.optimize.differential_evolution`.
-        It evaluates the current best candidate and prints progress. It never
-        requests termination: the optimization stops only by the internal
-        convergence criterion of SciPy (``tol`` and ``atol``) or by
-        ``maxiter``.
-
-        Parameters
-        ----------
-        xk : array_like
-            Current best transfer-function parameter vector.
-        convergence : float
-            Convergence measure supplied by SciPy.
-
-        Returns
-        -------
-        stop : bool
-            Always ``False``, so that SciPy decides when to stop.
-
-        Examples
-        --------
-        >>> t = np.arange(5, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(5), np.zeros(5), t
-        ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> with redirect_stdout(StringIO()):
-        ...     stopped = identification._de_callback(
-        ...         [0.1, 0.01, 0.02, 0.01], convergence=0.0
-        ...     )
-        >>> stopped
-        False
-        """
-        self.de_generation += 1
-        current_cost = self._cost(xk)
-        X_str = np.array2string(np.asarray(xk), precision=6, floatmode="fixed")
-        print(
-            f"Generation {self.de_generation:03d} | cost={current_cost:.3e} | x_best={X_str} | conv={convergence}"
-        )
-
-        return False
-
-    def _identify_de(self):
-        """
-        Identify a transfer function using Differential Evolution.
-
-        Optimizes the parameters ``[Kp, Tp1, Tp2, Tz]`` within the fixed
-        bounds configured by this method and stores the SciPy optimization
-        result in :attr:`result`.
-
-        Returns
-        -------
-        tuple
-            Identified transfer function and its fitness in percent.
-
-        Examples
-        --------
-        >>> t = np.arange(10, dtype=float) * 0.01
-        >>> identification = SystemIdentification(
-        ...     np.zeros(10), np.zeros(10), t
-        ... )
-        >>> from contextlib import redirect_stdout
-        >>> from io import StringIO
-        >>> from types import SimpleNamespace
-        >>> from unittest.mock import patch
-        >>> def fake_differential_evolution(func, bounds, callback, **kwargs):
-        ...     x = np.array([0.1, 0.01, 0.02, 0.01])
-        ...     return SimpleNamespace(x=x, fun=func(x), message="")
-        >>> with patch(
-        ...     "ross.bearings.magnetic.system_identification.differential_evolution",
-        ...     fake_differential_evolution,
-        ... ), redirect_stdout(StringIO()):
-        ...     model, fitness, model_output = identification._identify_de()
-        >>> isinstance(model, ct.TransferFunction), isinstance(fitness, float)
-        (True, True)
-        """
-        print("Starting identification using Differential Evolution (DE)...")
-        bounds = [(-0.1, 0.1), (-0.1, 0.1), (-0.1, 0.1), (-0.1, 0.1)]
-        de_options = {
-            "strategy": "rand1bin",
-            "maxiter": 50,
-            "popsize": 20,
-            "tol": 1e-4,
-            "atol": self.atol,
-            "mutation": (0.5, 1.0),
-            "recombination": 0.7,
-            "polish": True,
-            "disp": False,
-            "updating": "deferred",
-            "workers": -1,
-            "seed": None,
-        }
-
-        tic = time.time()
-        self.result = differential_evolution(
-            func=self._cost,
-            bounds=bounds,
-            callback=self._de_callback,
-            **de_options,
-        )
-        toc = time.time()
-
-        print(f"Optimization finished in: {toc - tic:.2f} s")
-        print(f"Stop reason: {self.result.message}")
-        print(f"Best x: {self.result.x} | Best cost: {self.result.fun}")
-        Kp, Tp1, Tp2, Tz = self.result.x
-        s = ct.tf("s")
-        model = Kp * (1 + s * Tz) / ((1 + s * Tp1) * (1 + s * Tp2))
-        response = ct.forced_response(model, T=self.t_ref, U=self.i_ref)
-        fitness = self._fitness(response.outputs)
-        print(f"Best x: {self.result.x} | Fitness: {fitness:.4f}")
-        model_response = response.outputs
-        return model, fitness, model_response
 
     def simulate_closed_loop(self, model, t, d):
         """
@@ -699,8 +511,7 @@ class SystemIdentification:
         Notes
         -----
         The predicted output is the closed-loop displacement obtained with
-        :meth:`simulate_closed_loop`, whereas ``"de"`` returns the response
-        forced by the current. Both are compared with ``y_ref``.
+        :meth:`simulate_closed_loop`, and it is compared with ``y_ref``.
         The simulation starts from zero initial conditions, so the fitness is
         reduced if the data begin with the system already in motion.
 
@@ -849,7 +660,7 @@ class SystemIdentification:
         )
         return model, fitness, model_response
 
-    def identify(self, method="de", **kwargs):
+    def identify(self, method, **kwargs):
         """
         Run a selected system-identification algorithm.
 
@@ -858,16 +669,14 @@ class SystemIdentification:
 
         Parameters
         ----------
-        method : str, optional
-            Method to use: ``"de"`` for Differential Evolution, ``"time"`` for the
-            closed-loop time-response fit, or ``"freq"`` for the
-            frequency-response fit. Defaults to ``"de"``.
+        method : str
+            Method to use: ``"time"`` for the closed-loop time-response fit, or
+            ``"freq"`` for the frequency-response fit.
         **kwargs
             Method-specific options. ``"time"`` requires ``n_poles`` and
             ``n_zeros``, and accepts the options of ``time_tfest``. ``"freq"``
             requires ``n_poles``, ``n_zeros``, ``min_frequency`` and
             ``max_frequency`` (in Hz), and accepts the options of ``tfest``.
-            ``"de"`` takes no options and raises ``TypeError`` if any is given.
 
         Returns
         -------
@@ -889,11 +698,9 @@ class SystemIdentification:
         >>> identification.identify(method="unknown")
         Traceback (most recent call last):
         ...
-        ValueError: Unknown method 'unknown'. Use 'de', 'time' or 'freq'.
+        ValueError: Unknown method 'unknown'. Use 'time' or 'freq'.
         """
-        self.function_call = 0
         identification_methods = {
-            "de": self._identify_de,
             "time": self._identify_time,
             "freq": self._identify_freq,
         }
@@ -902,6 +709,6 @@ class SystemIdentification:
             identify_method = identification_methods[method.lower()]
         except KeyError:
             raise ValueError(
-                f"Unknown method '{method}'. Use 'de', 'time' or 'freq'."
+                f"Unknown method '{method}'. Use 'time' or 'freq'."
             ) from None
         return identify_method(**kwargs)

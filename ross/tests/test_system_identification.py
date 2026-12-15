@@ -111,7 +111,7 @@ def test_chirp_disturbance_warns_above_nyquist():
 
 @pytest.mark.parametrize(
     "method, expected",
-    [("freq", "chirp"), ("FREQ", "chirp"), ("de", "prbs"), ("time", "prbs")],
+    [("freq", "chirp"), ("FREQ", "chirp"), ("time", "prbs")],
 )
 def test_ident_disturbance_dispatches_by_method(monkeypatch, method, expected):
     for name in ("chirp", "prbs"):
@@ -233,19 +233,12 @@ def test_freq_requires_arguments(missing):
         identification.identify("freq", **options)
 
 
-@pytest.mark.parametrize("method", ["de"])
-def test_identify_rejects_options_of_other_methods(method):
+@pytest.mark.parametrize("method", ["de", "slsqp"])
+def test_identify_rejects_removed_methods(method):
     identification = SystemIdentification(np.zeros(3), np.zeros(3), np.arange(3.0))
 
-    with pytest.raises(TypeError, match="n_poles"):
-        identification.identify(method, n_poles=8)
-
-
-def test_identify_rejects_removed_slsqp_method():
-    identification = SystemIdentification(np.zeros(3), np.zeros(3), np.arange(3.0))
-
-    with pytest.raises(ValueError, match="Unknown method 'slsqp'"):
-        identification.identify("slsqp")
+    with pytest.raises(ValueError, match=f"Unknown method '{method}'"):
+        identification.identify(method)
 
 
 def _closed_loop_current(t, d):
