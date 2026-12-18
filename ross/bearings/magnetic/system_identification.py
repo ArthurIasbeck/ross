@@ -3,14 +3,32 @@ from warnings import warn
 
 import control as ct
 import numpy as np
-from scipy.linalg import matrix_balance
+from scipy.linalg import expm, matrix_balance
 from scipy.signal import chirp
 
 from ross.bearings.magnetic.tfest import tfest
 from ross.bearings.magnetic.time_tfest import time_tfest
 from ross.utils import compute_freq_resp
 
-rng = np.random.default_rng(int(time.time()))
+
+def _make_rng(seed):
+    """Return the random generator of a seed.
+
+    Parameters
+    ----------
+    seed : int, None or numpy.random.Generator
+        A ``Generator`` is returned unchanged, so that one generator can feed
+        several disturbances in sequence. An integer gives a reproducible
+        generator. ``None`` draws fresh entropy, so results are not reproducible.
+
+    Returns
+    -------
+    numpy.random.Generator
+        Random generator.
+    """
+    if isinstance(seed, np.random.Generator):
+        return seed
+    return np.random.default_rng(seed)
 
 
 def get_prbs_ident_disturbance(
@@ -19,6 +37,7 @@ def get_prbs_ident_disturbance(
     steady_time=2.0,
     n_steps=30,
     step_amplitude=50.0,
+    seed=0,
 ):
     """
     Generate a pseudo-random disturbance signal with smooth transitions.
@@ -41,6 +60,11 @@ def get_prbs_ident_disturbance(
         Number of randomly generated disturbance levels. Defaults to 30.
     step_amplitude : float, optional
         Amplitude of the disturbance levels. Defaults to 50.0.
+    seed : int, None or numpy.random.Generator, optional
+        Seed of the random levels and durations. The same seed gives the same
+        signal. ``None`` draws fresh entropy. Passing a ``Generator`` continues
+        its sequence, which is how several disturbances are drawn reproducibly
+        one after another. Defaults to 0.
 
     Returns
     -------
@@ -48,11 +72,6 @@ def get_prbs_ident_disturbance(
         Time vector in seconds.
     u : ndarray
         Disturbance values sampled at the times in ``t``.
-
-    Notes
-    -----
-    The random generator is initialized when this module is imported. Calling
-    this function therefore produces a different realization on each call.
 
     Examples
     --------
@@ -67,6 +86,7 @@ def get_prbs_ident_disturbance(
             "Warning: changing_time is too short for the given dt. Consider increasing changing_time or decreasing dt."
         )
 
+    rng = _make_rng(seed)
     n_transient_cycles = (
         5  # Number of initial cycles for stabilization (without disturbance)
     )
@@ -211,6 +231,234 @@ def get_ident_disturbance(dt, method, **kwargs):
     if method.lower() == "freq":
         return get_chirp_ident_disturbance(dt, **kwargs)
     return get_prbs_ident_disturbance(dt, **kwargs)
+
+
+DISTURBANCE_TIME_TOLERANCE = 1e-6
+
+
+def resolve_disturbance_signal(signal, dt=None):
+    """
+    Validate a user-supplied disturbance and return its time vector and sampling step.
+
+    Parameters
+    ----------
+    signal : tuple or array_like
+        Either ``(t, u)``, with the sampling instants ``t`` and the values ``u``, or a
+        one-dimensional array ``u`` sampled at ``dt``.
+    dt : float, optional
+        Sampling interval, in seconds. Required when ``signal`` is an array alone. If
+        ``signal`` is ``(t, u)``, it must match the spacing of ``t``.
+
+    Returns
+    -------
+    t : numpy.ndarray
+        Sampling instants, starting at zero. They are returned as given, not rebuilt.
+    u : numpy.ndarray
+        Disturbance values, with the same number of samples as ``t``.
+    dt : float
+        Sampling interval, in seconds.
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ, there are fewer than two samples, a value is not finite,
+        ``t`` does not start at zero or is not uniformly spaced, or ``dt`` disagrees
+        with ``t``.
+
+    Warns
+    -----
+    UserWarning
+        If the first value of ``u`` is not close to zero. The identification assumes a
+        zero initial state, so such a start biases the fit.
+    """
+    if (
+        isinstance(signal, (tuple, list))
+        and len(signal) == 2
+        and np.ndim(signal[0]) == 1
+    ):
+        t = np.asarray(signal[0], dtype=float)
+        u = np.asarray(signal[1], dtype=float)
+    else:
+        if dt is None:
+            if np.ndim(signal) == 2:
+                raise ValueError(
+                    "A two-row array is not read as (t, u). Pass the pair as a tuple "
+                    "(t, u) or a list [t, u]."
+                )
+            raise ValueError(
+                "'dt' is required when the disturbance is given without its time vector."
+            )
+        u = np.asarray(signal, dtype=float)
+        t = None
+    if dt is not None and not (np.isfinite(dt) and dt > 0):
+        raise ValueError("'dt' must be a positive, finite number.")
+    if u.ndim != 1:
+        raise ValueError("The disturbance values must be a one-dimensional array.")
+    if u.size < 2:
+        raise ValueError("The disturbance must have at least 2 samples.")
+    if not np.all(np.isfinite(u)):
+        raise ValueError("The disturbance values must be finite.")
+
+    if t is None:
+        dt = float(dt)
+        t = np.arange(u.size) * dt
+    else:
+        if t.ndim != 1 or t.size != u.size:
+            raise ValueError(
+                "The time vector and the disturbance must have the same length."
+            )
+        if not np.all(np.isfinite(t)):
+            raise ValueError("The time vector must be finite.")
+        if t[0] != 0:
+            raise ValueError("The time vector must start at zero.")
+        spacing = (t[-1] - t[0]) / (u.size - 1)
+        if spacing <= 0:
+            raise ValueError("The time vector must be increasing.")
+        if np.max(np.abs(np.diff(t) - spacing)) > DISTURBANCE_TIME_TOLERANCE * spacing:
+            raise ValueError(
+                "The time vector must be uniformly spaced (relative tolerance 1e-6)."
+            )
+        if dt is not None and abs(dt - spacing) > DISTURBANCE_TIME_TOLERANCE * spacing:
+            raise ValueError(
+                f"'dt' ({dt:g} s) does not match the spacing of the time vector "
+                f"({spacing:g} s)."
+            )
+        dt = float(spacing)
+
+    if abs(u[0]) > 1e-3 * np.max(np.abs(u)):
+        warn(
+            "The disturbance does not start near zero. The identification assumes a "
+            "zero initial state, so the first samples bias the fit."
+        )
+    return t, u, dt
+
+
+def estimate_excitation_band(t, u, threshold_db=-40.0):
+    """
+    Estimate the frequency band in which a disturbance has energy.
+
+    The amplitude spectrum of ``u`` is computed with a Hann window, after the mean is
+    removed. The band is the smallest interval that contains every frequency whose
+    amplitude is at least ``threshold_db`` below the largest one. Only the disturbance
+    is used, never the measured response.
+
+    Parameters
+    ----------
+    t : array_like
+        Uniformly spaced sampling instants, with shape (N,).
+    u : array_like
+        Disturbance values, with shape (N,).
+    threshold_db : float, optional
+        Threshold relative to the largest amplitude, in dB. Default is -40.
+
+    Returns
+    -------
+    tuple of float
+        Lower and upper frequencies of the band, in Hz.
+
+    Raises
+    ------
+    ValueError
+        If the disturbance is constant or null, so that it has no band.
+    """
+    t = np.asarray(t, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    n = u.size
+    dt = (t[-1] - t[0]) / (n - 1)
+    freqs = np.fft.rfftfreq(n, d=dt)
+    spectrum = np.abs(np.fft.rfft((u - np.mean(u)) * np.hanning(n)))
+    spectrum[0] = 0.0
+    peak = spectrum.max()
+    if not np.isfinite(peak) or peak == 0:
+        raise ValueError("The disturbance has no frequency content to estimate a band.")
+    inside = np.flatnonzero(spectrum >= peak * 10.0 ** (threshold_db / 20.0))
+    return float(freqs[inside[0]]), float(freqs[inside[-1]])
+
+
+def _zoh_matrices(A, B, dt):
+    """
+    Return the exact zero-order-hold matrices of a continuous system.
+
+    The discrete state is ``x[k+1] = Ad x[k] + Bd u[k]``, with ``Ad`` and ``Bd``
+    taken from the exponential of the augmented matrix ``[[A dt, B dt], [0, 0]]``.
+
+    Parameters
+    ----------
+    A : ndarray, shape (n, n)
+        State matrix.
+    B : ndarray, shape (n, m)
+        Input matrix.
+    dt : float
+        Sampling interval in seconds.
+
+    Returns
+    -------
+    Ad, Bd : ndarray
+        Discrete state and input matrices.
+    """
+    n, m = B.shape
+    augmented = np.zeros((n + m, n + m))
+    augmented[:n, :n] = A * dt
+    augmented[:n, n:] = B * dt
+    exponential = expm(augmented)
+    return exponential[:n, :n], exponential[:n, n:]
+
+
+def zoh_forced_response(system, T, U, block_size=50_000):
+    """
+    Simulate a linear system with a zero-order-hold input.
+
+    Each input sample is held constant over its sampling interval, which is how
+    the magnetic-bearing data are generated and identified. The response is the
+    exact zero-order-hold discretization. ``control.forced_response`` interpolates
+    the input linearly instead, so the two responses differ.
+
+    The samples are simulated in blocks of ``block_size``. The state is carried
+    from one block to the next, so the result does not depend on the block size.
+    Only the outputs are returned and only one block of state history is kept in
+    memory, instead of the whole ``N x n`` history.
+
+    Parameters
+    ----------
+    system : control.TransferFunction or control.StateSpace
+        Linear time-invariant system.
+    T : array_like
+        Uniformly spaced sampling instants, with shape (N,).
+    U : array_like
+        Input, with shape (N,) for one input or (m, N) for m inputs, in the layout
+        of ``control.forced_response``.
+    block_size : int, optional
+        Number of samples simulated at once. Default is 50 000.
+
+    Returns
+    -------
+    numpy.ndarray
+        Outputs with shape (N,) for one output, or (p, N) for p outputs, in the
+        layout of ``control.forced_response(...).outputs``.
+    """
+    ss = ct.ss(system)
+    t = np.asarray(T, dtype=float).ravel()
+    u = np.asarray(U, dtype=float)
+    u = u.reshape(1, -1) if u.ndim == 1 else u
+    if ss.nstates == 0:
+        y = np.asarray(ss.D, dtype=float) @ u
+    else:
+        C = np.asarray(ss.C, dtype=float)
+        D = np.asarray(ss.D, dtype=float)
+        Ad, Bd = _zoh_matrices(
+            np.asarray(ss.A, float), np.asarray(ss.B, float), t[1] - t[0]
+        )
+        x = np.zeros(ss.nstates)
+        y = np.empty((C.shape[0], t.size))
+        for start in range(0, t.size, block_size):
+            stop = min(start + block_size, t.size)
+            Bu = Bd @ u[:, start:stop]
+            states = np.empty((stop - start, x.size))
+            for k in range(stop - start):
+                states[k] = x
+                x = Ad @ x + Bu[:, k]
+            y[:, start:stop] = C @ states.T + D @ u[:, start:stop]
+    return y[0] if y.shape[0] == 1 else y
 
 
 def _balanced_ss(system):
@@ -460,8 +708,7 @@ class SystemIdentification:
                     "response diverges and the time-domain fitness is meaningless."
                 )
 
-        response = ct.forced_response(closed_loop, T=t, U=d, return_states=False)
-        return np.asarray(response.outputs)
+        return np.asarray(zoh_forced_response(closed_loop, t, d))
 
     def _identify_freq(
         self,
@@ -499,8 +746,9 @@ class SystemIdentification:
         Returns
         -------
         tuple
-            Identified transfer function, its time-domain fitness in percent,
-            and the predicted output.
+            Identified transfer function, its frequency-domain fit in percent
+            (the ``fit_percent`` of the fit to the open-loop response), and
+            ``None``, because no time response is predicted.
 
         Raises
         ------
@@ -510,10 +758,10 @@ class SystemIdentification:
 
         Notes
         -----
-        The predicted output is the closed-loop displacement obtained with
-        :meth:`simulate_closed_loop`, and it is compared with ``y_ref``.
-        The simulation starts from zero initial conditions, so the fitness is
-        reduced if the data begin with the system already in motion.
+        The fit is done only on the open-loop response ``G`` within the chirp
+        band. The time-domain validation is not done on the identification
+        record, because the chirp is the data used by the fit. The caller
+        validates the model with another disturbance.
 
         The frequency responses are stored in :attr:`freq_data` and the fit
         result in :attr:`result`.
@@ -561,14 +809,9 @@ class SystemIdentification:
         model = self.result.to_tf()
         toc = time.time()
 
-        model_response = self.simulate_closed_loop(model, self.t_ref, self.d_ref)
-        fitness = self._fitness(model_response)
         print(f"Identification finished in: {toc - tic:.2f} s")
-        print(
-            f"Frequency-domain fit: {self.result.fit_percent:.4f} | "
-            f"Time-domain fitness: {fitness:.4f}"
-        )
-        return model, fitness, model_response
+        print(f"Frequency-domain fit: {self.result.fit_percent:.4f}")
+        return model, self.result.fit_percent, None
 
     def _identify_time(self, n_poles=None, n_zeros=None, **time_tfest_kwargs):
         """
@@ -586,8 +829,7 @@ class SystemIdentification:
         n_poles, n_zeros : int
             Number of poles and zeros of the model. Required.
         **time_tfest_kwargs
-            Additional options of ``time_tfest``, such as ``hold`` and
-            ``init_method``.
+            Additional options of ``time_tfest``, such as ``init_method``.
 
         Returns
         -------
@@ -635,7 +877,7 @@ class SystemIdentification:
         t = np.asarray(self.t_ref, dtype=float)
         d = np.asarray(self.d_ref, dtype=float)
         excitation = np.asarray(
-            ct.forced_response(_balanced_ss(-controller), T=t, U=d).outputs
+            zoh_forced_response(_balanced_ss(-controller), t, d)
         ).ravel()
 
         self.result = time_tfest(
@@ -682,7 +924,11 @@ class SystemIdentification:
         -------
         tuple
             Identified system model, its fitness in percent, and the predicted
-            output over the identification time vector.
+            output over the identification time vector. For ``"time"``, the
+            fitness is the time-domain fitness on the identification record and
+            the predicted output is that record's response. For ``"freq"``, the
+            fitness is the frequency-domain fit of the open-loop response, and
+            the predicted output is ``None``.
 
         Raises
         ------

@@ -406,7 +406,9 @@ class AmbTimeResponse:
 
         z_0 = np.block([[x_0], [d_x0], [x_c_0]]).reshape(-1)
 
-        self.t, self.y, _ = signal.lsim(sys, U=u, T=self.t, X0=z_0 / scale)
+        self.t, self.y, _ = signal.lsim(
+            sys, U=u, T=self.t, X0=z_0 / scale, interp=False
+        )
         print(f"Simulation time: {time.time() - tic:.2f} seconds")
 
         mma_dof = 2 * self.n_amb

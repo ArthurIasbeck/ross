@@ -15,7 +15,6 @@ from ross import AmbSystemIdentificationResult
 from ross.bearings.magnetic import amb_system_identification
 from ross.bearings.magnetic.amb_system_identification import (
     SystemIdentification,
-    get_ident_disturbance,
     AmbSystemIdentification,
 )
 from scipy import io as sio
@@ -5511,8 +5510,7 @@ class Rotor(object):
 
         The returned result contains one model for each direction of every
         magnetic bearing.  Direction keys have the form
-        ``"<bearing tag> (node <node>) - v"`` and
-        ``"<bearing tag> (node <node>) - w"``.  For data-driven methods,
+        ``"<tag> - v"`` and ``"<tag> - w"``, for example ``"AMB_1 - v"``. For data-driven methods,
         corresponding fitness values, disturbance signals, and reference
         data are also stored. For ``"reduce"``, both models are simulated in
         independent closed loops with the same MIMO sensor disturbance; the
@@ -5544,6 +5542,12 @@ class Rotor(object):
         time_to_converge : float or None, optional
             Time, in seconds, before which simulated samples are discarded.
             Use ``None`` to retain the complete response.  Default is 1.0.
+        seed : int, None or numpy.random.Generator, optional
+            Seed of the pseudo-random disturbances. The same seed reproduces the
+            disturbances, the simulations and the identified models. ``None``
+            draws fresh entropy, so the result is not reproducible. The
+            generator is created once per call, and the disturbances of all
+            directions are drawn from it in a fixed order. Default is 0.
         disturbance_changing_time : float, optional
             Duration, in seconds, of each transition in the generated
             disturbance. Default is 0.02 for ``method="time"`` and
@@ -5572,19 +5576,36 @@ class Rotor(object):
             is ``1000``.
         disturbance_chirp_duration : float, optional
             Duration, in seconds, of the chirp. For ``method="freq"`` it is the
-            identification chirp; it is required and must be greater than
+            identification chirp; it is required, unless ``disturbance_signal`` is given, and
+            must be greater than
             ``time_to_converge``. For ``method="time"`` it is the duration of the
             frequency-response validation chirp, which defaults to 30 s. Not used
             by ``method="reduce"``.
-        init_method, iv_max_iter, iv_tol, max_nfev, omega_c, hold : optional
+        init_method, iv_max_iter, iv_tol, max_nfev, omega_c : optional
             Options of :func:`ross.bearings.magnetic.time_tfest.time_tfest`,
-            used only by ``method="time"``. ``hold`` selects how the input
-            behaves between samples: ``"zoh"`` (the default, as in the original
-            algorithm) holds each sample constant, and ``"foh"`` interpolates
-            linearly. Data simulated by ROSS interpolate the input linearly, so
-            they need ``hold="foh"``. With the default ``"zoh"``, the identified
-            model of ``rotor_example_amb_simple`` with 2 poles and 1 zero has a
-            frequency-response error of about 120 %.
+            used only by ``method="time"``. The input is taken as constant over
+            each sample (zero-order hold).
+        disturbance_signal : tuple, numpy.ndarray or dict, optional
+            Sensor disturbance supplied by the user, used instead of the generated
+            one. Accepted forms: ``(t, u)``, with uniformly spaced sampling instants
+            ``t`` that start at zero, applied to every direction; a one-dimensional
+            array ``u`` sampled at ``dt``; or a dictionary with one entry per direction
+            key (``"<tag> - v"`` or ``"<tag> - w"``), each in one of the two
+            forms. The sampling interval comes from ``t`` and must agree with ``dt``
+            when both are given. The disturbance replaces, for each method, the
+            generated identification signal: for ``"time"``, the PRBS of
+            ``disturbance_step_amplitude``, ``disturbance_changing_time``,
+            ``disturbance_steady_time`` and ``disturbance_n_steps``; for ``"freq"``,
+            the chirp of ``disturbance_chirp_amplitude`` and
+            ``disturbance_chirp_duration``; for ``"reduce"``, the PRBS of every channel.
+            Giving a replaced option together with ``disturbance_signal`` raises
+            ``ValueError``. The validation disturbance and the chirp of the frequency
+            response stay generated.
+        disturbance_band_threshold_db : float, optional
+            Threshold, in dB below the largest amplitude of the spectrum of the user
+            disturbance, that defines the excitation band estimated for each direction.
+            Requires ``disturbance_signal``. Default is -40. The estimate uses only the
+            disturbance, never the measured response.
 
         Returns
         -------
@@ -5598,6 +5619,87 @@ class Rotor(object):
             For ``method="reduce"``, time and diagonal frequency fitness are
             stored in ``fit`` and ``fits``. The result also provides plotting methods
             for model responses, disturbances, and reference data.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is unknown or, for ``method="time"`` or ``method="freq"``, if
+            ``n_poles`` or ``n_zeros`` is missing. For ``method="freq"`` without
+            ``disturbance_signal``, also if ``disturbance_chirp_duration`` is missing or
+            not greater than ``time_to_converge``. With ``disturbance_signal``: if it
+            conflicts with a replaced option, if only one of the chirp limits is given,
+            if its sampling interval disagrees with ``dt``, if it has no sample at or
+            after ``time_to_converge``, or if a dictionary lacks a direction or has an
+            unknown key. ``disturbance_band_threshold_db`` without a disturbance signal
+            also raises it. Also if the disturbance is not a valid ``(t, u)`` pair (for
+            example, non-uniform or not starting at zero, non-finite values, fewer than
+            two samples, or no ``dt`` when given without its time vector); if the band
+            does not overlap the fit range; if the directions have different sampling
+            intervals; or, for ``method="reduce"``, different numbers of samples.
+        TypeError
+            If the removed ``hold`` option is given.
+
+        Notes
+        -----
+        For ``method="time"``, the model is fitted to the complete record of the
+        simulation, because it assumes a zero initial state. The samples before
+        ``time_to_converge`` are then discarded from the signals and from the model
+        output. ``fit["time"]`` measures the fit to the retained samples, that is, to
+        the data used by the identification. A second simulation, with a chirp of
+        ``disturbance_chirp_duration`` seconds, provides ``fit["freq"]`` within the chirp
+        range; it is a validation with a different signal. This fitness can be strongly
+        negative even when the relative error of the frequency response is small. For
+        ``rotor_example_amb_simple`` with 2 poles and 1 zero, ``fit["freq"]`` is about
+        -186 % with the current zero-order hold. Use a small ``dt`` (1e-4 s by default
+        for this method) and a fast disturbance (short ``disturbance_changing_time``),
+        so that the disturbance excites the plant poles within the sampling limit. A
+        model order too high for the excitation can make the initialization fail with
+        ``RuntimeError``. A disturbance that does not start at zero triggers a warning,
+        because the identification assumes a zero initial state.
+
+        For ``method="freq"``, two simulations are run per direction:
+
+        - The first one uses the chirp and provides the identification data. The fit
+          is done on the open-loop response ``G_eff = -T / (C (1 + T))``, where ``T``
+          is the closed-loop response from the sensor disturbance to the displacement
+          and ``C`` is the controller of the bearing. ``G_eff`` is the response of the
+          axis with the other bearing in closed loop. ``frequency_data`` stores this
+          ``G_eff`` within the chirp band as ``fr``, ``abs_fr`` and ``phase_fr``, and
+          ``fit["freq"]`` is the fitness of the model to it. The chirp is not used for
+          time-domain validation.
+        - The second one uses the randomly stepped disturbance (PRBS) and provides
+          ``time_data`` and ``fit["time"]``. The model is simulated in closed loop under
+          the same disturbance, so this is a validation with data that were not used by
+          the fit.
+
+        The logarithmic chirp sweeps the lowest frequencies first. The samples discarded
+        by ``time_to_converge`` can therefore raise the lowest frequency with useful
+        data above ``disturbance_chirp_min_frequency``.
+
+        The accuracy of ``method="freq"`` depends on the experiment: the simulation holds
+        the disturbance over each sample, so the response is that of a digital hold and
+        differs from the continuous-time plant by about half a sample of delay, which
+        grows with frequency. The maximum chirp frequency should therefore be well below
+        the Nyquist frequency. A short chirp increases the spectral leakage, and if
+        ``n_poles`` and ``n_zeros`` do not suit the plant, the model may have spurious
+        poles outside the chirp range.
+
+        With ``disturbance_signal``, the frequency band of ``method="freq"`` is the
+        estimated band of each direction, unless both ``disturbance_chirp_min_frequency``
+        and ``disturbance_chirp_max_frequency`` are given. The band is estimated from the
+        disturbance as given, before the samples are discarded by ``time_to_converge``.
+        For ``method="time"`` the estimated band is intersected with the range of the
+        generated chirp, because the frequency response of that method comes from the
+        generated chirp. The band used by each direction is stored as ``fit_band`` in
+        ``frequency_data``, and a warning reports it. A band that reaches the Nyquist
+        frequency also triggers a warning.
+
+        Every simulation of the identification holds the input constant over each
+        sampling interval (zero-order hold), as a digital controller does. The option
+        ``hold`` of ``method="time"`` was removed; passing it raises ``TypeError``.
+
+        ``method="time"`` warns when the sampling interval of a user disturbance is
+        larger than 1e-4 s. That limit is not yet calibrated for the zero-order hold.
 
         Examples
         --------

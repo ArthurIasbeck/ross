@@ -8102,6 +8102,52 @@ class ClearanceResults(Results):
         return fig
 
 
+def _minmax_decimation_indices(values, max_points):
+    """Return the indices kept when a long signal is drawn with few points.
+
+    The signal is split into consecutive blocks. Each block keeps the index of
+    its minimum and of its maximum, so the envelope and the peaks of the signal
+    stay visible. Signals with at most ``max_points`` samples keep every index.
+
+    Parameters
+    ----------
+    values : array_like
+        One-dimensional finite signal.
+    max_points : int or None
+        Maximum number of indices returned. ``None`` keeps every index.
+
+    Returns
+    -------
+    indices : ndarray of int
+        Increasing indices into ``values``.
+    """
+    values = np.asarray(values)
+    n = values.size
+    if max_points is None or n <= max_points:
+        return np.arange(n)
+
+    n_blocks = max(int(max_points) // 2, 1)
+    edges = np.linspace(0, n, n_blocks + 1).astype(int)
+    block = np.repeat(np.arange(n_blocks), np.diff(edges))
+    block_min = np.minimum.reduceat(values, edges[:-1])
+    block_max = np.maximum.reduceat(values, edges[:-1])
+
+    # First sample of each block that equals its minimum or its maximum.
+    candidates_min = np.flatnonzero(values == block_min[block])
+    candidates_max = np.flatnonzero(values == block_max[block])
+    _, first_min = np.unique(block[candidates_min], return_index=True)
+    _, first_max = np.unique(block[candidates_max], return_index=True)
+    return np.unique(
+        np.concatenate((candidates_min[first_min], candidates_max[first_max]))
+    )
+
+
+def _decimate_series(time, values, max_points):
+    """Return ``time`` and ``values`` restricted to the indices of ``values``."""
+    index = _minmax_decimation_indices(values, max_points)
+    return time[index], values[index]
+
+
 class AmbSystemIdentificationResult(Results):
     """Store and plot active magnetic bearing transfer-function results.
 
@@ -8162,6 +8208,7 @@ class AmbSystemIdentificationResult(Results):
         time_data=None,
         frequency_data=None,
         frequency_response=None,
+        seed=0,
     ):
         """Initialize an active magnetic bearing identification result.
 
@@ -8187,6 +8234,12 @@ class AmbSystemIdentificationResult(Results):
             Time-domain and frequency-domain experiment arrays indexed by
             identified direction. ``frequency_response`` contains FRFs for all
             input/output axis pairs. Each defaults to an empty dictionary.
+        seed : int or None, optional
+            Seed of the pseudo-random disturbances used by the identification,
+            kept so that the result can be reproduced. Default is 0.
+        seed : int or None, optional
+            Seed used to generate the pseudo-random disturbances. Stored so the
+            result can be reproduced. Default is 0.
 
         Examples
         --------
@@ -8213,6 +8266,7 @@ class AmbSystemIdentificationResult(Results):
         self.frequency_response = (
             {} if frequency_response is None else frequency_response
         )
+        self.seed = seed
 
     def plot_time_data(
         self,
@@ -8222,6 +8276,7 @@ class AmbSystemIdentificationResult(Results):
         displacement_units="m",
         fig=None,
         fig_kwargs=None,
+        max_points=20_000,
     ):
         """Plot identification signals and compare measured and model output.
 
@@ -8244,6 +8299,13 @@ class AmbSystemIdentificationResult(Results):
             a new figure is created.
         fig_kwargs : dict, optional
             Additional Plotly layout options.
+        max_points : int or None, optional
+            Maximum number of points drawn for each trace. Longer records are
+            reduced by keeping the minimum and the maximum of each block of
+            samples, so peaks stay visible. Use ``None`` to draw every sample.
+            The stored data and the fitness values are not changed. Default is
+            20000. Drawing every sample of a long record can produce a figure
+            too large for the browser to display.
 
         Returns
         -------
@@ -8280,10 +8342,20 @@ class AmbSystemIdentificationResult(Results):
             current = Q_(data["current_ident"], "A").to(current_units).m
             displacement = Q_(data["disp_ident"], "m").to(displacement_units).m
             model_output = Q_(data["model_output_ident"], "m").to(displacement_units).m
+            time_disturbance, disturbance = _decimate_series(
+                time, disturbance, max_points
+            )
+            time_current, current = _decimate_series(time, current, max_points)
+            time_displacement, displacement = _decimate_series(
+                time, displacement, max_points
+            )
+            time_model_output, model_output = _decimate_series(
+                time, model_output, max_points
+            )
 
             fig.add_trace(
                 go.Scatter(
-                    x=time,
+                    x=time_disturbance,
                     y=disturbance,
                     mode="lines",
                     name=f"Disturbance - {key}",
@@ -8301,7 +8373,7 @@ class AmbSystemIdentificationResult(Results):
             )
             fig.add_trace(
                 go.Scatter(
-                    x=time,
+                    x=time_current,
                     y=current,
                     mode="lines",
                     name=f"Current - {key}",
@@ -8317,7 +8389,7 @@ class AmbSystemIdentificationResult(Results):
             )
             fig.add_trace(
                 go.Scatter(
-                    x=time,
+                    x=time_displacement,
                     y=displacement,
                     mode="lines",
                     name=f"Measured displacement - {key}",
@@ -8334,7 +8406,7 @@ class AmbSystemIdentificationResult(Results):
             )
             fig.add_trace(
                 go.Scatter(
-                    x=time,
+                    x=time_model_output,
                     y=model_output,
                     mode="lines",
                     name=f"Model output - {key}",
@@ -8368,9 +8440,14 @@ class AmbSystemIdentificationResult(Results):
         """Plot measured and model frequency-response magnitude and phase.
 
         Each identified direction contributes measured and model curves in
-        separate magnitude and phase rows. The frequency axis is logarithmic;
-        nonpositive frequencies, including the DC point, are omitted. The
-        measured and model phase curves are unwrapped for display.
+        separate magnitude and phase rows. For ``method="freq"``, the measured
+        curve is the open-loop response ``G_eff`` obtained from the chirp
+        response, within the chirp band, which is the data the fitness refers
+        to. For ``method="reduce"``, the measured and model curves are the
+        ``G_eff`` of the full and reduced models, each obtained from its
+        closed-loop FRF. The frequency axis is logarithmic and starts at 1 Hz: frequencies
+        below 1 Hz, including the DC point, are omitted. The measured and model phase curves
+        are unwrapped for display.
 
         Parameters
         ----------
@@ -8401,6 +8478,9 @@ class AmbSystemIdentificationResult(Results):
                 subplot_titles=("Magnitude", "Phase"),
             )
 
+        # Lowest frequency shown on every frequency axis of the identification.
+        f_min = Q_(1.0, "Hz").to(frequency_units).m
+        f_max = 0.0
         colors = list(tableau_colors.values())
         for index, (key, data) in enumerate(self.frequency_data.items()):
             frequency_fitness = (
@@ -8412,16 +8492,17 @@ class AmbSystemIdentificationResult(Results):
                 else None
             )
             frequency = Q_(data["f"], "Hz").to(frequency_units).m
-            positive = frequency > 0
-            frequency = frequency[positive]
+            in_range = frequency >= f_min
+            frequency = frequency[in_range]
             if frequency.size == 0:
                 continue
+            f_max = max(f_max, float(frequency.max()))
 
             color = colors[index % len(colors)]
-            magnitude = np.asarray(data["abs_fr"])[positive]
-            model_magnitude = np.asarray(data["model_magnitude"])[positive]
-            phase = np.asarray(data["phase_fr"])[positive]
-            model_phase = np.asarray(data["model_phase"])[positive]
+            magnitude = np.asarray(data["abs_fr"])[in_range]
+            model_magnitude = np.asarray(data["model_magnitude"])[in_range]
+            phase = np.asarray(data["phase_fr"])[in_range]
+            model_phase = np.asarray(data["model_phase"])[in_range]
 
             for row, measured, predicted, quantity in (
                 (1, magnitude, model_magnitude, "Magnitude (m/A)"),
@@ -8467,6 +8548,11 @@ class AmbSystemIdentificationResult(Results):
         fig.update_xaxes(
             type="log", title_text=f"Frequency ({frequency_units})", row=2, col=1
         )
+        if f_max > 0:
+            # Plotly log axes take the range as log10 values.
+            x_range = [np.log10(f_min), np.log10(f_max)]
+            fig.update_xaxes(range=x_range, row=1, col=1)
+            fig.update_xaxes(range=x_range, row=2, col=1)
         fig.update_yaxes(title_text="Magnitude (m/A)", row=1, col=1)
         fig.update_yaxes(title_text="Phase (rad)", row=2, col=1)
         fig.update_layout(title="Identification Frequency Data", **fig_kwargs)

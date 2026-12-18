@@ -12,8 +12,8 @@ Nonlinear refinement of the closed-loop output error (CLOE), with the prediction
 algorithm.
 
 The simulations of the candidate models use a balanced state-space realization,
-discretized exactly (``expm`` of augmented matrices) under the input hold selected by
-``hold``, and simulated sample by sample. ``ct.forced_response`` and ``ct.c2d`` are not
+discretized exactly (``expm`` of augmented matrices) under a zero-order hold, and
+simulated sample by sample. ``ct.forced_response`` and ``ct.c2d`` are not
 used in the cost functions. The filtered-derivative filters (SVF and IV prefilters) use
 a controllable realization whose states are the filtered derivatives, simulated in the
 same way. The sample-by-sample loops (``_sim_loop`` and ``_filter_loop``) are compiled
@@ -40,15 +40,12 @@ from scipy.optimize import least_squares
 __all__ = ["TimeTfestResult", "time_tfest"]
 
 
-def _init_hint(hold):
-    """Return what to try when the initialization fails, for the given ``hold``."""
-    hint = (
+def _init_hint():
+    """Return what to try when the initialization fails."""
+    return (
         "Try a lower n_poles, a faster excitation (shorter PRBS transition and "
-        "plateau), or a smaller sampling interval"
+        "plateau), or a smaller sampling interval."
     )
-    if hold == "zoh":
-        hint += ", or hold='foh' if the input is linear between samples"
-    return hint + "."
 
 
 @dataclass
@@ -189,31 +186,6 @@ def _zoh(A, B, Ts):
     return E[:n, :n], E[:n, n:]
 
 
-def _discretize(A, B, Ts, hold):
-    """Discretize (A, B) under the input hold, with the first-order-hold correction.
-
-    With ``hold="zoh"`` the input is constant over each sample. With ``hold="foh"`` it is
-    linear between samples. The FOH state is z_k = x_k - Gamma1 u_k, so that
-    z_{k+1} = Ad z_k + Bd u_k, with Bd = Gamma0 + Ad Gamma1, and the output gains the
-    direct term C Gamma1. Returns (Ad, Bd, Gamma1), with Gamma1 zero for ZOH. The
-    matrices are SISO in the input: Bd has shape (n, 1) and Gamma1 has shape (n,).
-    """
-    n = A.shape[0]
-    if hold == "zoh":
-        Ad, Bd = _zoh(A, B, Ts)
-        return Ad, Bd, np.zeros(n)
-    M = np.zeros((n + 2, n + 2))
-    M[:n, :n] = A * Ts
-    M[:n, n : n + 1] = B * Ts
-    M[n, n + 1] = 1.0
-    E = sla.expm(M)
-    Ad = E[:n, :n]
-    Gamma1 = E[:n, n + 1]
-    Gamma0 = E[:n, n] - Gamma1
-    Bd = (Gamma0 + Ad @ Gamma1)[:, None]
-    return Ad, Bd, Gamma1
-
-
 @njit
 def _sim_loop(Ad, bd, Cb, dv, u, x0):
     """Sample-by-sample loop of the discrete model, compiled with Numba.
@@ -284,22 +256,22 @@ def _filter_loop(Ad, bd, Cmat, dvec, U, x0):
     return out
 
 
-def _simulate(A, B, C, D, Ts, u, hold):
+def _simulate(A, B, C, D, Ts, u):
     """Response of (A, B, C, D) to the sampled input ``u``, from zero state x_0 = 0.
 
     The realization is balanced by a diagonal scale (similarity) before the
-    discretization in ``_discretize``. The sample-by-sample loop is ``_sim_loop``,
+    discretization in ``_zoh``. The sample-by-sample loop is ``_sim_loop``,
     compiled with Numba. Returns an array (q, N), with q output rows.
     """
     scale = _balance(A)
     Ab = A * scale[None, :] / scale[:, None]
     Bb = B / scale[:, None]
     Cb = C * scale[None, :]
-    Ad, Bd, gamma1 = _discretize(Ab, Bb, Ts, hold)
+    Ad, Bd = _zoh(Ab, Bb, Ts)
     bd = Bd[:, 0]
-    dv = np.ravel(D).astype(float) + Cb @ gamma1
+    dv = np.ravel(D).astype(float)
     u = np.asarray(u, dtype=float)
-    x0 = -gamma1 * u[0]
+    x0 = np.zeros(Ad.shape[0])
     return _sim_loop(
         np.ascontiguousarray(Ad),
         np.ascontiguousarray(bd),
@@ -310,12 +282,12 @@ def _simulate(A, B, C, D, Ts, u, hold):
     )
 
 
-def _filter_bank(den, signals, Ts, hold):
+def _filter_bank(den, signals, Ts):
     """Filtered derivatives p^k/den(p) of each signal, for k = 0..n.
 
     A single controllable realization of 1/den(p) is used, whose states are the
     filtered derivatives. The signals (columns of ``signals``) are simulated together,
-    sample by sample, under the input hold ``hold`` at ``Ts``, from zero state. The
+    sample by sample, under a zero-order hold at ``Ts``, from zero state. The
     loop is ``_filter_loop``, compiled with Numba. Returns an array (n+1, c, N).
     """
     den = np.asarray(den, dtype=float)
@@ -332,10 +304,10 @@ def _filter_bank(den, signals, Ts, hold):
         Cs.append(Ck[0] * scale)
         ds.append(dk[0, 0])
     Cmat = np.array(Cs)
-    Ad, Bd, gamma1 = _discretize(Ab, Bb, Ts, hold)
-    dvec = np.array(ds) + Cmat @ gamma1
+    Ad, Bd = _zoh(Ab, Bb, Ts)
+    dvec = np.array(ds)
     U = np.asarray(signals, dtype=float)
-    x0 = -np.outer(gamma1, U[0])
+    x0 = np.zeros((Ad.shape[0], U.shape[1]))
     out = _filter_loop(
         np.ascontiguousarray(Ad),
         np.ascontiguousarray(Bd[:, 0]),
@@ -355,15 +327,13 @@ def _solve_ls(A, b):
     return x / scale
 
 
-def _svf_init(y_n, u_n, n_poles, n_zeros, Ts_n, hold):
+def _svf_init(y_n, u_n, n_poles, n_zeros, Ts_n):
     """SVF initialization: equation error filtered by (p+1)^(-n), solved by LS.
 
     The filter transient is not discarded: data and filters start from rest (zero
     states), so the filtered equation holds from the first sample.
     """
-    bank = _filter_bank(
-        np.poly(-np.ones(n_poles)), np.column_stack([y_n, u_n]), Ts_n, hold
-    )
+    bank = _filter_bank(np.poly(-np.ones(n_poles)), np.column_stack([y_n, u_n]), Ts_n)
     phi = np.column_stack(
         [-bank[k, 0] for k in range(n_poles)] + [bank[k, 1] for k in range(n_zeros + 1)]
     )
@@ -389,9 +359,7 @@ def _iv_valid(theta, n_poles, ctrl):
     return bool(np.all(np.isfinite(A_cl)) and _is_stable(A_cl))
 
 
-def _iv_refine(
-    theta0, y_n, u_n, r_n, n_poles, n_zeros, ctrl, Ts_n, max_iter, tol, hold
-):
+def _iv_refine(theta0, y_n, u_n, r_n, n_poles, n_zeros, ctrl, Ts_n, max_iter, tol):
     """CLSRIVC refinement from θ0.
 
     A new θ is accepted only after checking that it is finite and that the closed loop
@@ -411,9 +379,9 @@ def _iv_refine(
         a, _ = _split(theta, n_poles)
         a_s = _mirror_poly(a)
         A_cl, B_cl, C_out, D_out = _plant_closed(theta, n_poles, ctrl)
-        sig = _simulate(A_cl, B_cl, C_out, D_out, Ts_n, r_n, hold)
+        sig = _simulate(A_cl, B_cl, C_out, D_out, Ts_n, r_n)
         x_hat, u_hat = sig[0], sig[1]
-        bank = _filter_bank(a_s, np.column_stack([y_n, u_n, x_hat, u_hat]), Ts_n, hold)
+        bank = _filter_bank(a_s, np.column_stack([y_n, u_n, x_hat, u_hat]), Ts_n)
         phi = np.column_stack(
             [-bank[k, 0] for k in range(n_poles)]
             + [bank[k, 1] for k in range(n_zeros + 1)]
@@ -437,12 +405,12 @@ def _iv_refine(
     return theta_valid, n_it
 
 
-def _predict(theta, n_poles, r_n, ctrl, Ts_n, hold):
+def _predict(theta, n_poles, r_n, ctrl, Ts_n):
     """Simulated output (normalized) in closed loop, or None if the closed loop is unstable."""
     A_cl, B_cl, C_out, D_out = _plant_closed(theta, n_poles, ctrl)
     if not _is_stable(A_cl):
         return None
-    return _simulate(A_cl, B_cl, C_out[:1], D_out[:1], Ts_n, r_n, hold)[0]
+    return _simulate(A_cl, B_cl, C_out[:1], D_out[:1], Ts_n, r_n)[0]
 
 
 def _to_physical(theta, n_poles, n_zeros, omega_c, gain):
@@ -474,9 +442,12 @@ def time_tfest(
     iv_tol=1e-8,
     max_nfev=2000,
     omega_c=None,
-    hold="zoh",
 ):
     """Estimate a continuous-time transfer function from closed-loop time data.
+
+    The input is assumed constant over each sample (zero-order hold), as in the
+    original algorithm. Data must be generated under the same assumption, for example
+    with ``scipy.signal.lsim(..., interp=False)``.
 
     Parameters
     ----------
@@ -507,11 +478,6 @@ def time_tfest(
     omega_c : float, optional
         Normalization frequency in rad/s. If None, the geometric mean of
         ``2*pi/T_total`` and ``pi/Ts`` is used.
-    hold : {"zoh", "foh"}, optional
-        Assumed behavior of the input between samples. ``"zoh"`` holds each sample
-        constant, as in the original algorithm. ``"foh"`` interpolates linearly, which
-        is how ``lsim`` and ``forced_response`` treat the input, so data simulated that
-        way need ``"foh"``. Default is ``"zoh"``.
 
     Returns
     -------
@@ -529,16 +495,18 @@ def time_tfest(
     Examples
     --------
     A first-order plant G(s) = 50/(s + 20) with a proportional controller C = 2. The
-    data are simulated by ``control.forced_response``, which interpolates the input
-    linearly, so ``hold="foh"`` is used. The closed loop is 50/(s + 120), and the
-    estimate recovers the plant pole.
+    data are simulated with a zero-order hold on ``r``, using ``scipy.signal.lsim`` with
+    ``interp=False``. The closed loop is 50/(s + 120), and the estimate recovers the
+    plant pole.
 
+    >>> from scipy.signal import lsim
     >>> t = np.linspace(0.0, 1.0, 1001)
     >>> r = np.sin(2 * np.pi * 3.0 * t) + 0.5 * np.sin(2 * np.pi * 11.0 * t)
     >>> C = ct.tf([2.0], [1.0])
-    >>> y = ct.forced_response(ct.feedback(ct.tf([50.0], [1.0, 20.0]), C), t, r).outputs
+    >>> cl = ct.ss(ct.feedback(ct.tf([50.0], [1.0, 20.0]), C))
+    >>> _, y, _ = lsim((cl.A, cl.B, cl.C, cl.D), U=r, T=t, interp=False)
     >>> u = r - 2.0 * y
-    >>> result = time_tfest(t, u, y, n_poles=1, n_zeros=0, controller=C, r=r, hold="foh")
+    >>> result = time_tfest(t, u, y, n_poles=1, n_zeros=0, controller=C, r=r)
     >>> np.round(result.denominator, 3)
     array([ 1., 20.])
     >>> result.fit_percent > 99.9
@@ -570,8 +538,6 @@ def time_tfest(
         raise ValueError("Requires 0 <= n_zeros <= n_poles.")
     if init_method not in ("svf", "iv", "all"):
         raise ValueError("init_method must be 'svf', 'iv' or 'all'.")
-    if hold not in ("zoh", "foh"):
-        raise ValueError("hold must be 'zoh' or 'foh'.")
     if r.size != N:
         raise ValueError("r must have the same number of elements as t.")
     if not np.all(np.isfinite(r)):
@@ -593,23 +559,23 @@ def time_tfest(
     ctrl = (ss_c.A / omega_c, ss_c.B / omega_c, gain * ss_c.C, gain * ss_c.D)
 
     n, m = n_poles, n_zeros
-    theta_svf = _svf_init(y_n, u_n, n, m, Ts_n, hold)
+    theta_svf = _svf_init(y_n, u_n, n, m, Ts_n)
     cands = {"svf": theta_svf}
     n_iv = 0
     if init_method in ("iv", "all"):
         theta_iv, n_iv = _iv_refine(
-            theta_svf, y_n, u_n, r_n, n, m, ctrl, Ts_n, iv_max_iter, iv_tol, hold
+            theta_svf, y_n, u_n, r_n, n, m, ctrl, Ts_n, iv_max_iter, iv_tol
         )
         if theta_iv is not None:
             cands["iv"] = theta_iv
         elif init_method == "iv":
             raise RuntimeError(
                 "No valid IV candidate: the SVF initial theta is unstable in closed loop "
-                f"or not finite. {_init_hint(hold)}"
+                f"or not finite. {_init_hint()}"
             )
 
     def predict(theta):
-        return _predict(theta, n, r_n, ctrl, Ts_n, hold)
+        return _predict(theta, n, r_n, ctrl, Ts_n)
 
     init_fit, init_cost = {}, {}
     for name, th in cands.items():
@@ -628,7 +594,7 @@ def time_tfest(
     if not np.isfinite(init_cost[chosen]):
         raise RuntimeError(
             "No initialization produced a model with a finite simulation. "
-            + _init_hint(hold)
+            + _init_hint()
         )
 
     def residual(theta):

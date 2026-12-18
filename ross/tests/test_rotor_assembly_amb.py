@@ -595,14 +595,18 @@ def test_run_amb_system_identification(monkeypatch):
         assert data["t_ident"].size > 0
         assert np.all(np.diff(data["t_ident"]) >= 0)
 
+    import ross.bearings.magnetic.amb_system_identification as amb_identification
+
     forced_response_calls = []
-    original_forced_response = ct.forced_response
+    original_forced_response = amb_identification.zoh_forced_response
 
-    def track_forced_response(system, *args, **kwargs):
-        forced_response_calls.append((system, kwargs["T"], kwargs["U"]))
-        return original_forced_response(system, *args, **kwargs)
+    def track_forced_response(system, t, U):
+        forced_response_calls.append((system, t, U))
+        return original_forced_response(system, t, U)
 
-    monkeypatch.setattr(ct, "forced_response", track_forced_response)
+    monkeypatch.setattr(
+        amb_identification, "zoh_forced_response", track_forced_response
+    )
     reduce_result = rotor.run_amb_system_identification(
         "reduce",
         num_modes=4,
@@ -616,6 +620,7 @@ def test_run_amb_system_identification(monkeypatch):
     assert len(forced_response_calls) == 2
     assert_allclose(forced_response_calls[0][1], forced_response_calls[1][1])
     assert_allclose(forced_response_calls[0][2], forced_response_calls[1][2])
+    assert forced_response_calls[0][0] is not forced_response_calls[1][0]
     assert set(reduce_result.time_data) == expected_keys
     assert set(reduce_result.frequency_data) == expected_keys
     assert set(reduce_result.fit["time"]) == expected_keys
@@ -688,10 +693,14 @@ def test_amb_tf_identification_generates_configurable_chirp(monkeypatch):
 
     class FakeSystemIdentification:
         def __init__(self, i_ref, y_ref, t_ref, d_ref=None, bearing=None):
-            pass
+            self.freq_data = {
+                "f": np.array([1.0, 2.0]),
+                "open_loop_fr": np.ones(2, dtype=complex),
+            }
 
         def identify(self, method, **kwargs):
-            return ct.tf([1.0], [1.0]), 0.0, np.zeros(4)
+            predicted = None if method == "freq" else np.zeros(4)
+            return ct.tf([1.0], [1.0]), 0.0, predicted
 
     monkeypatch.setattr(
         "ross.bearings.magnetic.amb_system_identification.SystemIdentification",
@@ -759,10 +768,14 @@ def test_amb_tf_identification_chirp_uses_default_parameters(monkeypatch):
 
     class FakeSystemIdentification:
         def __init__(self, i_ref, y_ref, t_ref, d_ref=None, bearing=None):
-            pass
+            self.freq_data = {
+                "f": np.array([1.0, 2.0]),
+                "open_loop_fr": np.ones(2, dtype=complex),
+            }
 
         def identify(self, method, **kwargs):
-            return ct.tf([1.0], [1.0]), 0.0, np.zeros(4)
+            predicted = None if method == "freq" else np.zeros(4)
+            return ct.tf([1.0], [1.0]), 0.0, predicted
 
     monkeypatch.setattr(
         "ross.bearings.magnetic.amb_system_identification.SystemIdentification",
@@ -850,10 +863,15 @@ def _fake_identification_workflow(monkeypatch, rotor):
         def __init__(self, **kwargs):
             calls["init"].append(kwargs)
             self.t_ref = kwargs["t_ref"]
+            self.freq_data = {
+                "f": np.array([1.0, 2.0]),
+                "open_loop_fr": np.ones(2, dtype=complex),
+            }
 
         def identify(self, method, **kwargs):
             calls["identify"].append((method, kwargs))
-            return ct.tf([1.0], [1.0]), -1.0, np.zeros(self.t_ref.size)
+            predicted = None if method == "freq" else np.zeros(self.t_ref.size)
+            return ct.tf([1.0], [1.0]), -1.0, predicted
 
         def simulate_closed_loop(self, model, t, d):
             assert t[0] == 0  # Simulated before trimming
@@ -1047,7 +1065,6 @@ def test_amb_time_identification_forwards_options_to_time_tfest(monkeypatch):
         "time",
         n_poles=2,
         n_zeros=1,
-        hold="foh",
         init_method="svf",
         time_to_converge=None,
     )
@@ -1056,7 +1073,7 @@ def test_amb_time_identification_forwards_options_to_time_tfest(monkeypatch):
     for options in received:
         assert options["n_poles"] == 2
         assert options["n_zeros"] == 1
-        assert options["hold"] == "foh"
+        assert "hold" not in options
         assert options["init_method"] == "svf"
 
 
@@ -1093,13 +1110,16 @@ def test_amb_sensor_disturbance_goes_through_the_whole_controller():
 def test_amb_freq_identification_matches_direct_response():
     """Check the sign convention of G = -T / (C (1 + T)) on the rotor model.
 
-    With one excited axis, G recovered from the closed loop must be equal to the
-    direct response between current and displacement.
+    With one bearing there is no coupling, so the open-loop response G_eff that
+    the fit uses must be equal to the direct response between current and
+    displacement. The fit and the stored data refer to the same G_eff.
     """
-    from ross.bearings.magnetic.amb_utils import get_ambs
+    from ross.bearings.magnetic.amb_system_identification import (
+        AmbSystemIdentification,
+    )
+    from ross.utils import compute_freq_resp
 
     rotor = rotor_example_amb_simple()
-    controller = get_ambs(rotor)[0].get_analog_controller()
 
     # 6 poles and 4 zeros are the order of this plant within the chirp range.
     # With 8 poles and 5 zeros, the poles in excess fall outside that range and
@@ -1113,16 +1133,23 @@ def test_amb_freq_identification_matches_direct_response():
         disturbance_n_steps=20,
     )
 
-    from ross.utils import compute_freq_resp
-
     assert len(result.models) == 2
     for key, data in result.frequency_data.items():
-        f, _, _, T, _ = compute_freq_resp(data["t_fr"], data["disp_fr"], data["d_fr"])
-        band = (f >= 5) & (f <= 500)
-        s = 2j * np.pi * f[band]
-        recovered = -T[band] / (controller(s) * (1 + T[band]))
-        assert_allclose(recovered, data["fr"][band], rtol=1e-3)
+        f_full, _, _, direct, _ = compute_freq_resp(
+            data["t_fr"], data["disp_fr"], data["current_fr"]
+        )
+        in_chirp = np.isin(f_full, data["f"])
+        assert_equal(f_full[in_chirp], data["f"])
+        band = (data["f"] >= 5) & (data["f"] <= 500)
+        s = 2j * np.pi * data["f"][band]
+        assert_allclose(data["fr"][band], direct[in_chirp][band], rtol=1e-3)
         assert_allclose(result.models[key](s), data["fr"][band], rtol=0.02)
+
+        model_fr = data["model_magnitude"] * np.exp(1j * data["model_phase"])
+        expected_fit = AmbSystemIdentification._frequency_response_fitness(
+            data["fr"], model_fr
+        )
+        assert_allclose(result.fit["freq"][key], expected_fit, rtol=1e-9)
         assert result.fit["time"][key] > 99
 
 
@@ -1294,13 +1321,37 @@ def test_amb_system_identification_plot_frequency_data_unwraps_phase():
 
     fig = result.plot_frequency_data()
 
-    assert_allclose(fig.data[2].x, [0.5, 1.0, 2.0, 3.0, 4.0])
-    assert_allclose(fig.data[2].y, np.unwrap(measured_phase[1:]))
-    assert_allclose(fig.data[3].y, np.unwrap(model_phase[1:]))
+    assert_allclose(fig.data[2].x, [1.0, 2.0, 3.0, 4.0])
+    assert_allclose(fig.data[2].y, np.unwrap(measured_phase[2:]))
+    assert_allclose(fig.data[3].y, np.unwrap(model_phase[2:]))
     assert np.all(np.abs(np.diff(fig.data[2].y)) < np.pi)
     assert np.all(np.abs(np.diff(fig.data[3].y)) < np.pi)
     assert_allclose(result.frequency_data["test"]["phase_fr"], measured_phase)
     assert_allclose(result.frequency_data["test"]["model_phase"], model_phase)
+
+
+def test_amb_system_identification_plot_frequency_axis_starts_at_1_hz():
+    frequency = np.array([0.01, 0.5, 1.0, 10.0, 100.0])
+    result = AmbSystemIdentificationResult(
+        models={},
+        fits={},
+        method="time",
+        frequency_data={
+            "test": {
+                "f": frequency,
+                "abs_fr": np.ones(5),
+                "phase_fr": np.zeros(5),
+                "model_magnitude": np.ones(5),
+                "model_phase": np.zeros(5),
+            }
+        },
+    )
+
+    fig = result.plot_frequency_data()
+
+    assert_allclose(fig.data[0].x, [1.0, 10.0, 100.0])
+    assert_allclose(fig.layout.xaxis.range, [0.0, 2.0])
+    assert_allclose(fig.layout.xaxis2.range, [0.0, 2.0])
 
 
 def test_amb_system_identification_plot_omits_missing_fitness():
@@ -1397,7 +1448,7 @@ def test_amb_time_identification_matches_frf_in_sign_and_gain(monkeypatch):
     monkeypatch.setattr(system_identification, "rng", np.random.default_rng(0))
     rotor = rotor_example_amb_simple()
     result = rotor.run_amb_system_identification(
-        "time", n_poles=2, n_zeros=1, hold="foh", dt=1e-4
+        "time", n_poles=2, n_zeros=1, dt=1e-4
     )
 
     assert set(result.models) == {
@@ -1418,9 +1469,296 @@ def test_amb_time_identification_complex_rotor_meets_frequency_criterion(monkeyp
 
     monkeypatch.setattr(system_identification, "rng", np.random.default_rng(1))
     result = rotor_example_amb_complex_controllers().run_amb_system_identification(
-        "time", n_poles=6, n_zeros=4, hold="foh", dt=1e-4
+        "time", n_poles=6, n_zeros=4, dt=1e-4
     )
 
     for key in result.models:
         assert result.fit["time"][key] > 99, key
         assert result.fit["freq"][key] > 95, key
+
+
+def _user_chirp(dt, duration, min_frequency, max_frequency):
+    """Return the chirp that ``method="freq"`` generates by default, as ``(t, u)``."""
+    from ross.bearings.magnetic.system_identification import get_ident_disturbance
+
+    return get_ident_disturbance(
+        dt,
+        "freq",
+        duration=duration,
+        amplitude=10e-6,
+        min_frequency=min_frequency,
+        max_frequency=max_frequency,
+    )
+
+
+def test_user_chirp_reproduces_generated_freq_identification():
+    """A user chirp equal to the generated one gives the same models and data."""
+    rotor = rotor_example_amb_simple()
+    generated = rotor.run_amb_system_identification(
+        "freq",
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-3,
+        disturbance_chirp_duration=5.0,
+        disturbance_chirp_min_frequency=1.0,
+        disturbance_chirp_max_frequency=100.0,
+        max_nfev=50,
+    )
+    user = rotor.run_amb_system_identification(
+        "freq",
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-3,
+        disturbance_signal=_user_chirp(1e-3, 5.0, 1.0, 100.0),
+        disturbance_chirp_min_frequency=1.0,
+        disturbance_chirp_max_frequency=100.0,
+        max_nfev=50,
+    )
+
+    for key in generated.models:
+        assert_allclose(user.models[key].den, generated.models[key].den, rtol=1e-12)
+        assert_allclose(user.models[key].num, generated.models[key].num, rtol=1e-12)
+        assert user.fit["freq"][key] == pytest.approx(
+            generated.fit["freq"][key], rel=1e-12
+        )
+        assert_equal(
+            user.frequency_data[key]["d_fr"], generated.frequency_data[key]["d_fr"]
+        )
+
+
+def test_user_time_identification_is_deterministic():
+    rotor = rotor_example_amb_simple()
+    signal = _user_chirp(1e-4, 3.0, 1.0, 300.0)
+    options = dict(
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-4,
+        disturbance_chirp_duration=3.0,
+        disturbance_signal=signal,
+    )
+
+    first = rotor.run_amb_system_identification("time", **options)
+    second = rotor.run_amb_system_identification("time", **options)
+
+    for key in first.models:
+        assert_equal(first.models[key].den, second.models[key].den)
+        assert_equal(first.models[key].num, second.models[key].num)
+        assert first.fit["time"][key] == second.fit["time"][key]
+
+
+def test_user_disturbance_is_stored_on_the_identification_samples():
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 3.0, 1.0, 100.0)
+    result = rotor.run_amb_system_identification(
+        "time",
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-3,
+        disturbance_signal=(t, u),
+        disturbance_chirp_duration=3.0,
+        time_to_converge=None,
+    )
+
+    for data in result.time_data.values():
+        assert_equal(data["t_ident"], t)
+        assert_equal(data["d_ident"], u)
+
+
+def test_estimated_band_is_reported_for_each_direction():
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 3.0, 1.0, 100.0)
+    with pytest.warns(UserWarning, match="Frequency band used"):
+        result = rotor.run_amb_system_identification(
+            "freq",
+            n_poles=2,
+            n_zeros=1,
+            dt=1e-3,
+            disturbance_signal=(t, u),
+            time_to_converge=1.0,
+            max_nfev=10,
+        )
+
+    # Calibration (plan D14): the Hann-window estimate of a 1-100 Hz chirp ends near
+    # 77 Hz, because the chirp ends at the edge of the window, where it is attenuated.
+    for data in result.frequency_data.values():
+        low, high = data["fit_band"]
+        assert low <= 1.5
+        assert high >= 0.7 * 100.0
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs", "error", "message"),
+    [
+        (
+            "freq",
+            {"disturbance_chirp_min_frequency": 1.0},
+            ValueError,
+            "must be given together",
+        ),
+        (
+            "time",
+            {"disturbance_step_amplitude": 1e-5},
+            ValueError,
+            "disturbance_step_amplitude",
+        ),
+        (
+            "time",
+            {"disturbance_band_threshold_db": -20.0},
+            ValueError,
+            "requires 'disturbance_signal'",
+        ),
+        ("time", {"hold": "foh"}, TypeError, "'hold' was removed"),
+        ("time", {"dt": 2e-4}, ValueError, "does not match"),
+        ("time", {"time_to_converge": 5.0}, ValueError, "no samples at or after"),
+        (
+            "time",
+            {"disturbance_chirp_duration": 0.5},
+            ValueError,
+            "must be greater than 'time_to_converge'",
+        ),
+    ],
+)
+def test_user_disturbance_argument_errors(method, kwargs, error, message):
+    rotor = rotor_example_amb_simple()
+    t = np.arange(2001) * 1e-4
+    u = np.sin(2 * np.pi * 50.0 * t)
+    u[0] = 0.0
+    options = {"n_poles": 2, "n_zeros": 1, **kwargs}
+    if "hold" not in kwargs and "disturbance_band_threshold_db" not in kwargs:
+        options["disturbance_signal"] = (t, u)
+
+    with pytest.raises(error, match=message):
+        rotor.run_amb_system_identification(method, **options)
+
+
+def test_user_disturbance_dict_must_cover_every_direction():
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 3.0, 1.0, 100.0)
+
+    with pytest.raises(ValueError, match="missing the directions"):
+        rotor.run_amb_system_identification(
+            "reduce", disturbance_signal={"AMB_1 - w": (t, u)}, dt=1e-3
+        )
+
+
+def test_time_method_warns_for_a_coarse_user_step():
+    from ross.bearings.magnetic.amb_system_identification import (
+        AmbSystemIdentification,
+    )
+
+    rotor = rotor_example_amb_simple()
+    t = np.arange(4001) * 2e-4
+    u = np.sin(2 * np.pi * 20.0 * t)
+    u[0] = 0.0
+
+    with pytest.warns(UserWarning, match="larger than 0.0001 s"):
+        AmbSystemIdentification(rotor)._resolve_user_disturbances(
+            "time", disturbance_signal=(t, u), time_to_converge=None
+        )
+
+
+def test_user_reduce_disturbance_reaches_every_channel_and_dict_is_per_channel():
+    rotor = rotor_example_amb_simple()
+    t = np.arange(801) * 0.01
+    u1 = 1e-5 * np.sin(2 * np.pi * 0.7 * t)
+    u1[0] = 0.0
+    u2 = 1e-5 * np.cos(2 * np.pi * 0.9 * t)
+    u2[0] = 1e-5
+    # One bearing gives two directions; index 0 is "w" and index 1 is "v".
+    keys = ["AMB_1 - w", "AMB_1 - v"]
+
+    single = rotor.run_amb_system_identification(
+        "reduce",
+        dt=0.01,
+        num_modes=4,
+        time_to_converge=None,
+        disturbance_signal=(t, u1),
+    )
+    for key in keys:
+        assert_equal(single.time_data[key]["d_ident"], u1)
+        assert_equal(single.time_data[key]["t_ident"], t)
+
+    per_channel = {key: (t, u1 if index % 2 == 0 else u2) for index, key in enumerate(keys)}
+    result = rotor.run_amb_system_identification(
+        "reduce",
+        dt=0.01,
+        num_modes=4,
+        time_to_converge=None,
+        disturbance_signal=per_channel,
+    )
+    # Each channel keeps its own disturbance, in the order of the direction keys.
+    for index, key in enumerate(keys):
+        assert_equal(result.time_data[key]["d_ident"], u1 if index % 2 == 0 else u2)
+
+
+def test_user_time_identification_stores_the_samples_after_the_cut():
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 3.0, 1.0, 100.0)
+    result = rotor.run_amb_system_identification(
+        "time",
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-3,
+        disturbance_signal=(t, u),
+        disturbance_chirp_duration=3.0,
+        time_to_converge=1.0,
+    )
+
+    keep = t >= 1.0
+    for data in result.time_data.values():
+        assert_equal(data["d_ident"], u[keep])
+        assert_equal(data["t_ident"], t[keep])
+
+
+def test_user_chirp_band_estimate_matches_explicit_band_fit():
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 5.0, 1.0, 100.0)
+    common = dict(
+        n_poles=2,
+        n_zeros=1,
+        dt=1e-3,
+        disturbance_signal=(t, u),
+        time_to_converge=1.0,
+        max_nfev=50,
+    )
+    with pytest.warns(UserWarning, match="Frequency band used"):
+        estimated = rotor.run_amb_system_identification("freq", **common)
+    explicit = rotor.run_amb_system_identification(
+        "freq",
+        disturbance_chirp_min_frequency=1.0,
+        disturbance_chirp_max_frequency=100.0,
+        **common,
+    )
+
+    # The two models must agree in the band where the excitation has energy.
+    f = 2 * np.pi * np.logspace(np.log10(2.5), np.log10(76.0), 100)
+    for key in estimated.models:
+        reference = np.abs(explicit.models[key](1j * f))
+        difference = np.abs(estimated.models[key](1j * f) - explicit.models[key](1j * f))
+        assert np.max(difference / reference) < 0.02, key
+
+
+def test_user_band_above_nyquist_warns_before_identifying(monkeypatch):
+    from ross.bearings.magnetic.amb_system_identification import (
+        AmbSystemIdentification,
+    )
+
+    def stop(self, method, **options):
+        raise RuntimeError("stop after the warning")
+
+    monkeypatch.setattr(SystemIdentification, "identify", stop)
+    rotor = rotor_example_amb_simple()
+    t, u = _user_chirp(1e-3, 3.0, 1.0, 100.0)
+
+    with pytest.warns(UserWarning, match="above the Nyquist frequency"):
+        with pytest.raises(RuntimeError, match="stop after the warning"):
+            AmbSystemIdentification(rotor).run_amb_system_identification(
+                "freq",
+                n_poles=2,
+                n_zeros=1,
+                dt=1e-3,
+                disturbance_signal=(t, u),
+                disturbance_chirp_min_frequency=1.0,
+                disturbance_chirp_max_frequency=600.0,
+                time_to_converge=1.0,
+            )

@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import control as ct
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_equal
+from scipy.signal import lsim
 
 import ross.bearings.magnetic.system_identification as system_identification
 from ross.bearings.magnetic.system_identification import (
@@ -49,11 +50,18 @@ def _known_bearing():
     return SimpleNamespace(get_analog_controller=lambda: controller)
 
 
+def _zoh_response(system, t, d):
+    """Response of ``system`` to ``d``, with each sample of ``d`` held over its interval."""
+    sys = ct.ss(system)
+    _, y, _ = lsim((sys.A, sys.B, sys.C, sys.D), U=d, T=t, interp=False)
+    return y
+
+
 def _closed_loop_displacement(t, d):
     loop = _known_plant() * ct.ss(_known_bearing().get_analog_controller())
     closed_loop = -ct.feedback(loop, 1)
     assert np.all(closed_loop.poles().real < 0)
-    return ct.forced_response(closed_loop, T=t, U=d).outputs
+    return _zoh_response(closed_loop, t, d)
 
 
 @pytest.fixture(scope="module")
@@ -144,8 +152,8 @@ def test_freq_recovers_known_plant(freq_identification):
     data = identification.freq_data
     plant_fr = _known_plant()(2j * np.pi * data["f"])
 
-    # The linear interpolation of the simulation input and the spectral leakage
-    # limit the accuracy near the upper limit of the chirp.
+    # The zero-order hold of the simulation and the spectral leakage limit the
+    # accuracy near the upper limit of the chirp.
     inner = (data["f"] > 5) & (data["f"] < 500)
     assert_allclose(data["open_loop_fr"][inner], plant_fr[inner], rtol=0.02)
     assert_allclose(model(2j * np.pi * data["f"])[inner], plant_fr[inner], rtol=0.02)
@@ -156,8 +164,11 @@ def test_freq_recovers_known_plant(freq_identification):
     assert len(model.poles()) == 8
     assert len(model.zeros()) == 5
 
+    # The fitness is the frequency-domain fit of the open-loop response. No time
+    # response is predicted on the chirp, which is validated with the PRBS instead.
     assert fitness > 99
-    assert y_model.shape == identification.y_ref.shape
+    assert_allclose(fitness, identification.result.fit_percent)
+    assert y_model is None
 
 
 def test_freq_fits_only_the_chirp_range(freq_identification, monkeypatch):
@@ -244,21 +255,20 @@ def test_identify_rejects_removed_methods(method):
 def _closed_loop_current(t, d):
     """Return the bearing current u = -C (y + d) of the closed loop."""
     current = -ct.feedback(_known_bearing().get_analog_controller(), _known_plant())
-    return ct.forced_response(current, T=t, U=d).outputs
+    return _zoh_response(current, t, d)
 
 
 @pytest.fixture(scope="module")
 def time_identification():
-    # A fixed seed makes the PRBS, and therefore the test, reproducible.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(system_identification, "rng", np.random.default_rng(0))
-        t, d = get_prbs_ident_disturbance(
-            1e-4,
-            changing_time=0.002,
-            steady_time=0.02,
-            n_steps=500,
-            step_amplitude=10e-6,
-        )
+    # The seed makes the PRBS, and therefore the test, reproducible.
+    t, d = get_prbs_ident_disturbance(
+        1e-4,
+        changing_time=0.002,
+        steady_time=0.02,
+        n_steps=500,
+        step_amplitude=10e-6,
+        seed=0,
+    )
     identification = SystemIdentification(
         _closed_loop_current(t, d),
         _closed_loop_displacement(t, d),
@@ -266,9 +276,7 @@ def time_identification():
         d_ref=d,
         bearing=_known_bearing(),
     )
-    model, fitness, y_model = identification.identify(
-        "time", n_poles=8, n_zeros=5, hold="foh"
-    )
+    model, fitness, y_model = identification.identify("time", n_poles=8, n_zeros=5)
     return identification, model, fitness, y_model
 
 
@@ -318,10 +326,140 @@ def test_time_forwards_options_and_excitation(monkeypatch):
     identification = SystemIdentification(
         np.zeros(200), np.zeros(200), t, d_ref=d, bearing=bearing
     )
-    identification.identify("time", n_poles=2, n_zeros=1, hold="foh", init_method="svf")
+    identification.identify("time", n_poles=2, n_zeros=1, init_method="svf")
 
-    expected_r = ct.forced_response(-bearing.get_analog_controller(), T=t, U=d).outputs
+    expected_r = _zoh_response(-bearing.get_analog_controller(), t, d)
     assert calls["n_poles"] == 2
     assert calls["n_zeros"] == 1
-    assert calls["options"] == {"hold": "foh", "init_method": "svf"}
+    assert calls["options"] == {"init_method": "svf"}
     assert_allclose(calls["r"], expected_r, rtol=1e-7, atol=1e-10)
+
+
+def test_zoh_forced_response_matches_exact_discretization():
+    """The identification simulations hold each input sample (exact ZOH, via expm)."""
+    from scipy.linalg import expm
+
+    rng = np.random.default_rng(5)
+    n, m, p = 4, 2, 2
+    A = rng.normal(size=(n, n))
+    A -= (np.max(np.linalg.eigvals(A).real) + 1.0) * np.eye(n)
+    B = rng.normal(size=(n, m))
+    C = rng.normal(size=(p, n))
+    D = rng.normal(size=(p, m))
+    dt = 1e-3
+    t = np.arange(400) * dt
+    U = rng.normal(size=(m, t.size))
+
+    M = np.zeros((n + m, n + m))
+    M[:n, :n] = A * dt
+    M[:n, n:] = B * dt
+    E = expm(M)
+    Ad, Bd = E[:n, :n], E[:n, n:]
+    x = np.zeros(n)
+    expected = np.empty((p, t.size))
+    for k in range(t.size):
+        expected[:, k] = C @ x + D @ U[:, k]
+        x = Ad @ x + Bd @ U[:, k]
+
+    actual = system_identification.zoh_forced_response(ct.ss(A, B, C, D), t, U)
+
+    assert actual.shape == (p, t.size)
+    assert_allclose(actual, expected, rtol=1e-12, atol=1e-12 * np.max(np.abs(expected)))
+
+
+def test_resolve_disturbance_signal_keeps_given_time_vector():
+    t = np.arange(50) * 1e-3
+    u = np.sin(2 * np.pi * 10.0 * t)
+
+    t_out, u_out, dt = system_identification.resolve_disturbance_signal((t, u))
+
+    assert t_out is t
+    assert_equal(u_out, u)
+    assert dt == pytest.approx(1e-3, rel=1e-12)
+
+
+def test_resolve_disturbance_signal_accepts_a_list_pair():
+    t = np.arange(10) * 1e-3
+    u = np.sin(2 * np.pi * 50.0 * t)
+    u[0] = 0.0
+
+    t_out, u_out, dt = system_identification.resolve_disturbance_signal([t, u])
+
+    assert_equal(u_out, u)
+    assert dt == pytest.approx(1e-3, rel=1e-12)
+
+
+def test_resolve_disturbance_signal_builds_time_from_dt():
+    u = np.ones(20)
+    u[0] = 0.0
+
+    t, u_out, dt = system_identification.resolve_disturbance_signal(u, dt=2e-3)
+
+    assert_allclose(t, np.arange(20) * 2e-3)
+    assert_equal(u_out, u)
+    assert dt == 2e-3
+
+
+@pytest.mark.parametrize(
+    ("signal", "dt", "message"),
+    [
+        (np.ones(10), None, "'dt' is required"),
+        ((np.arange(10) * 1e-3, np.ones(9)), None, "same length"),
+        ((np.arange(10) * 1e-3 + 1.0, np.ones(10)), None, "start at zero"),
+        ((np.arange(10.0) ** 2 * 1e-3, np.ones(10)), None, "uniformly spaced"),
+        ((np.arange(10) * 1e-3, np.r_[0.0, np.nan, np.ones(8)]), None, "finite"),
+        ((np.array([0.0]), np.array([0.0])), None, "at least 2 samples"),
+        ((np.arange(10) * 1e-3, np.ones(10)), 2e-3, "does not match"),
+        (np.ones(10), 0.0, "positive, finite"),
+        (np.ones(10), -1e-3, "positive, finite"),
+        (np.ones((2, 10)), None, "two-row array"),
+    ],
+)
+def test_resolve_disturbance_signal_rejects_invalid_input(signal, dt, message):
+    with pytest.raises(ValueError, match=message):
+        system_identification.resolve_disturbance_signal(signal, dt=dt)
+
+
+def test_resolve_disturbance_signal_warns_when_not_starting_near_zero():
+    t = np.arange(10) * 1e-3
+
+    with pytest.warns(UserWarning, match="does not start near zero"):
+        system_identification.resolve_disturbance_signal((t, np.ones(10)))
+
+
+def test_estimate_excitation_band_follows_a_pure_tone():
+    t = np.arange(4000) * 1e-3
+    u = 1.0 + np.sin(2 * np.pi * 50.0 * t)
+
+    f_min, f_max = system_identification.estimate_excitation_band(t, u, -40.0)
+
+    assert f_min <= 50.0 <= f_max
+    assert f_max - f_min < 5.0
+
+
+def test_estimate_excitation_band_threshold_nests():
+    t = np.arange(4000) * 1e-3
+    u = np.sin(2 * np.pi * 50.0 * t) + 0.05 * np.sin(2 * np.pi * 200.0 * t)
+
+    low_20, high_20 = system_identification.estimate_excitation_band(t, u, -20.0)
+    low_40, high_40 = system_identification.estimate_excitation_band(t, u, -40.0)
+
+    assert low_40 <= low_20 <= high_20 <= high_40
+    assert high_20 < 100.0
+    assert high_40 >= 200.0
+
+
+def test_estimate_excitation_band_ignores_the_mean():
+    t = np.arange(4000) * 1e-3
+    u = 5.0 + np.sin(2 * np.pi * 50.0 * t)
+
+    f_min, _ = system_identification.estimate_excitation_band(t, u, -40.0)
+
+    assert f_min > 40.0
+
+
+def test_estimate_excitation_band_rejects_constant_disturbance():
+    t = np.arange(100) * 1e-3
+
+    with pytest.raises(ValueError, match="no frequency content"):
+        system_identification.estimate_excitation_band(t, np.ones(100))

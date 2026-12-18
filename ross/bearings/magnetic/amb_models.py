@@ -195,7 +195,6 @@ def rotor_example_amb_complex_controllers(ambs=True):
     alpha = 0.392
     c_13 = (
         1e6
-        * 0.0062
         * (s + 46)
         / s
         * 0.0062
@@ -216,7 +215,6 @@ def rotor_example_amb_complex_controllers(ambs=True):
 
     c_24 = (
         1e6
-        * 0.0046
         * 0.0046
         * (s + 35)
         / s
