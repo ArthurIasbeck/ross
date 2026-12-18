@@ -150,13 +150,13 @@ def test_prbs_disturbance():
 def test_freq_recovers_known_plant(freq_identification):
     identification, model, fitness, y_model = freq_identification
     data = identification.freq_data
-    plant_fr = _known_plant()(2j * np.pi * data["f"])
+    plant_freq = _known_plant()(2j * np.pi * data["f"])
 
     # The zero-order hold of the simulation and the spectral leakage limit the
     # accuracy near the upper limit of the chirp.
     inner = (data["f"] > 5) & (data["f"] < 500)
-    assert_allclose(data["open_loop_fr"][inner], plant_fr[inner], rtol=0.02)
-    assert_allclose(model(2j * np.pi * data["f"])[inner], plant_fr[inner], rtol=0.02)
+    assert_allclose(data["open_loop_freq"][inner], plant_freq[inner], rtol=0.02)
+    assert_allclose(model(2j * np.pi * data["f"])[inner], plant_freq[inner], rtol=0.02)
 
     unstable_poles = [pole for pole in model.poles() if pole.real > 0]
     assert len(unstable_poles) == 1
@@ -283,10 +283,12 @@ def time_identification():
 def test_time_recovers_known_plant(time_identification):
     identification, model, fitness, y_model = time_identification
     w = 2 * np.pi * np.logspace(0, 3, 300)
-    plant_fr = _known_plant()(1j * w)
-    model_fr = model(1j * w)
+    plant_freq = _known_plant()(1j * w)
+    model_freq = model(1j * w)
 
-    relative_error = np.linalg.norm(model_fr - plant_fr) / np.linalg.norm(plant_fr)
+    relative_error = np.linalg.norm(model_freq - plant_freq) / np.linalg.norm(
+        plant_freq
+    )
     assert relative_error < 0.01
 
     unstable_poles = [pole for pole in model.poles() if pole.real > 0]
@@ -405,7 +407,6 @@ def test_resolve_disturbance_signal_builds_time_from_dt():
     [
         (np.ones(10), None, "'dt' is required"),
         ((np.arange(10) * 1e-3, np.ones(9)), None, "same length"),
-        ((np.arange(10) * 1e-3 + 1.0, np.ones(10)), None, "start at zero"),
         ((np.arange(10.0) ** 2 * 1e-3, np.ones(10)), None, "uniformly spaced"),
         ((np.arange(10) * 1e-3, np.r_[0.0, np.nan, np.ones(8)]), None, "finite"),
         ((np.array([0.0]), np.array([0.0])), None, "at least 2 samples"),
@@ -463,3 +464,14 @@ def test_estimate_excitation_band_rejects_constant_disturbance():
 
     with pytest.raises(ValueError, match="no frequency content"):
         system_identification.estimate_excitation_band(t, np.ones(100))
+
+
+def test_resolve_disturbance_signal_shifts_time_vector_to_start_at_zero():
+    t = np.arange(10) * 1e-3 + 1.0
+    u = np.ones(10)
+
+    t_out, _, dt = system_identification.resolve_disturbance_signal((t, u))
+
+    assert t_out[0] == 0.0
+    assert_allclose(t_out, np.arange(10) * 1e-3, atol=1e-12)
+    assert dt == pytest.approx(1e-3)

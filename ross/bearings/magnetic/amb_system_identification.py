@@ -1,11 +1,21 @@
+"""Transfer-function identification of the magnetic bearings of a rotor.
+
+This module provides :class:`AmbSystemIdentification`, which identifies one model for
+each direction of every magnetic bearing of a rotor with the ``"time"``, ``"freq"``
+and ``"reduce"`` methods, and the helpers that generate the identification
+disturbances.
+"""
+
 from copy import deepcopy
+from dataclasses import dataclass
+from typing import Optional
 from warnings import warn
 
 import numpy as np
 import control as ct
 from scipy.signal import chirp
 
-from ross.bearings.magnetic.amb_utils import get_ambs
+from ross.bearings.magnetic.amb_utils import fit_percent, get_ambs
 from ross.bearings.magnetic.reduce_model import ReduceModel
 from ross.bearings.magnetic.system_identification import (
     _balanced_ss,
@@ -33,7 +43,7 @@ TIME_TFEST_OPTIONS = (
 
 # Duration, in seconds, of the frequency-response validation chirp of "time". A
 # short identification record gave a poor frequency-response fit; the duration
-# was chosen empirically (see plan section 11).
+# was chosen empirically.
 TIME_CHIRP_DURATION = 30.0
 
 # Kwargs that a user-supplied ``disturbance_signal`` replaces, by method. The other
@@ -54,16 +64,90 @@ USER_DISTURBANCE_CONFLICTS = {
     ),
 }
 
-# Sampling interval, in seconds, for which the "time" method was calibrated. Larger
-# steps trigger a warning when a user disturbance is given.
-TIME_METHOD_MAX_DT = 1e-4
+
+@dataclass
+class _DataDrivenSettings:
+    """Options shared by every direction of the ``"time"`` and ``"freq"`` methods.
+
+    Instances are built by :meth:`AmbSystemIdentification._data_driven_settings`.
+
+    Attributes
+    ----------
+    method : str
+        ``"time"`` or ``"freq"``.
+    dt : float
+        Sampling interval, in seconds.
+    speed : float
+        Rotor speed, in rad/s.
+    num_modes : int
+        Number of modes of the rotor model.
+    ident_disturbance_kwargs : dict
+        Keyword arguments of the generated identification disturbance.
+    prbs_kwargs : dict
+        Keyword arguments of the PRBS disturbances, including their shared generator.
+    identify_kwargs : dict
+        Keyword arguments of the identification method.
+    chirp_amplitude : float
+        Amplitude of the chirp that gives the frequency response of ``"time"``.
+    chirp_min_frequency, chirp_max_frequency : float
+        Frequency range, in Hz, of the generated chirp.
+    time_chirp_duration : float
+        Duration, in seconds, of the chirp of ``"time"``.
+    band_explicit : bool
+        Whether the user gave the frequency band of the user disturbances.
+    band_threshold_db : float
+        Threshold, in dB, used to estimate the band of a user disturbance.
+    user_disturbances : dict or None
+        Resolved user disturbances by direction key, or ``None``.
+    """
+
+    method: str
+    dt: float
+    speed: float
+    num_modes: int
+    ident_disturbance_kwargs: dict
+    prbs_kwargs: dict
+    identify_kwargs: dict
+    chirp_amplitude: float
+    chirp_min_frequency: float
+    chirp_max_frequency: float
+    time_chirp_duration: float
+    band_explicit: bool
+    band_threshold_db: float
+    user_disturbances: Optional[dict]
+
+
+def _effective_open_loop_response(closed_loop, controller, omega):
+    """Return the effective open-loop response ``G = -T / (C (1 + T))``.
+
+    ``T`` is the closed-loop FRF ``y / d`` of a direction, and ``C`` is the analog
+    controller of the bearing that holds it. The same relation is used by ``"time"``,
+    ``"freq"`` and ``"reduce"``, so that every method stores the same quantity.
+
+    Parameters
+    ----------
+    closed_loop : numpy.ndarray
+        Complex closed-loop FRF ``T`` at each frequency.
+    controller : control.StateSpace or control.TransferFunction
+        Analog controller ``C`` of the bearing.
+    omega : numpy.ndarray
+        Angular frequencies, in rad/s, at which ``closed_loop`` is evaluated.
+
+    Returns
+    -------
+    numpy.ndarray
+        Complex effective open-loop response at each frequency.
+    """
+    ctrl_mag, ctrl_phase, _ = ct.frequency_response(controller, omega)
+    controller_freq = np.atleast_1d(np.squeeze(ctrl_mag * np.exp(1j * ctrl_phase)))
+    return -closed_loop / (controller_freq * (1 + closed_loop))
 
 
 class AmbSystemIdentification:
     """Coordinate transfer-function identification for magnetic bearings.
 
-    This class groups the data-driven identification and Hankel model
-    reduction workflows used to obtain one model for each orthogonal direction
+    This class groups the data-driven identification and model reduction
+    workflows used to obtain one model for each orthogonal direction
     of every magnetic bearing in a rotor.
 
     Parameters
@@ -90,7 +174,6 @@ class AmbSystemIdentification:
         band and the returned data are described in
         :meth:`ross.Rotor.run_amb_system_identification`, the public entry point.
         """
-
         from ross import AmbSystemIdentificationResult
 
         valid_methods = {"time", "freq", "reduce"}
@@ -102,12 +185,9 @@ class AmbSystemIdentification:
         user_disturbances = self._resolve_user_disturbances(method, **kwargs)
 
         models = {}
-        fits = {}
         fit = {"time": {}, "freq": {}}
         time_data = {}
         frequency_data = {}
-        frequency_response = {}
-        channel_names = None
 
         if method in ["time", "freq"]:
             data_driven_kwargs = {
@@ -117,7 +197,6 @@ class AmbSystemIdentification:
                 "time_data": time_data,
                 "fit": fit,
                 "frequency_data": frequency_data,
-                "frequency_response": frequency_response,
                 "user_disturbances": user_disturbances,
             }
             self._run_amb_tf_data_driven_identification(**data_driven_kwargs)
@@ -126,32 +205,25 @@ class AmbSystemIdentification:
             reduction_kwargs = {
                 **kwargs,
                 "models": models,
-                "fits": fits,
                 "fit": fit,
                 "time_data": time_data,
                 "frequency_data": frequency_data,
-                "frequency_response": frequency_response,
                 "user_disturbances": user_disturbances,
             }
             self._run_amb_tf_reduction_identification(**reduction_kwargs)
-            fits.update(fit["freq"])
 
-            ambs = get_ambs(self.rotor)
-            channel_names = [
-                f"{amb.tag} - {axis}"
-                for amb in ambs
-                for axis in ("Current v", "Current w")
-            ]
+        ambs = get_ambs(self.rotor)
+        channel_names = [
+            self._amb_axis_key(ambs, index) for index in range(2 * len(ambs))
+        ]
 
         return AmbSystemIdentificationResult(
             models=models,
-            fits=fits,
             fit=fit,
             method=method,
             channel_names=channel_names,
             time_data=time_data,
             frequency_data=frequency_data,
-            frequency_response=frequency_response,
             seed=kwargs.get("seed", 0),
         )
 
@@ -198,19 +270,6 @@ class AmbSystemIdentification:
         if missing:
             raise ValueError(f"Method '{method}' requires: {', '.join(missing)}.")
 
-        if user_signal and method == "freq":
-            # The identification chirp of "freq" comes from the user's time vector. The
-            # validation chirp of "time" is still generated, so its check remains.
-            return
-        duration = kwargs.get("disturbance_chirp_duration")
-        if duration is None:
-            duration = TIME_CHIRP_DURATION
-        time_to_converge = kwargs.get("time_to_converge", 1.0)
-        if time_to_converge is not None and duration <= time_to_converge:
-            raise ValueError(
-                "'disturbance_chirp_duration' must be greater than 'time_to_converge'."
-            )
-
     def _resolve_user_disturbances(self, method, **kwargs):
         """Validate ``disturbance_signal`` for every direction.
 
@@ -253,19 +312,6 @@ class AmbSystemIdentification:
             raise ValueError(
                 "All directions of 'disturbance_signal' must have the same number of samples."
             )
-        time_to_converge = kwargs.get("time_to_converge", 1.0)
-        if time_to_converge is not None and any(
-            not np.any(t >= time_to_converge) for t, _, _ in resolved.values()
-        ):
-            raise ValueError(
-                "'disturbance_signal' has no samples at or after 'time_to_converge'."
-            )
-        if method == "time" and max(steps) > TIME_METHOD_MAX_DT * (1 + 1e-6):
-            warn(
-                f"The sampling interval {max(steps):g} s is larger than "
-                f"{TIME_METHOD_MAX_DT:g} s, the value for which method='time' was "
-                "calibrated. The result may be less accurate."
-            )
         return resolved
 
     def _run_amb_tf_reduction_identification(self, **kwargs):
@@ -294,9 +340,6 @@ class AmbSystemIdentification:
         dt : float, optional
             Sampling interval, in seconds, used for the disturbance and
             time-response simulation. Default is 1e-3.
-        time_to_converge : float or None, optional
-            Samples before this time are discarded. Use ``None`` to keep all
-            samples. Default is 1.0.
         disturbance_changing_time, disturbance_steady_time : float, optional
             Transition and nominal steady durations of generated disturbance
             steps. Defaults are 0.5 and 5 seconds, respectively.
@@ -316,9 +359,6 @@ class AmbSystemIdentification:
             Dictionary to receive, for each aligned channel, the effective
             open-loop responses of the full model (measured) and of the reduced
             model (model).
-        frequency_response : dict
-            Dictionary to receive the open-loop input/output frequency responses
-            of the full model.
 
         Returns
         -------
@@ -335,7 +375,6 @@ class AmbSystemIdentification:
         >>> rotor = rotor_example_amb_simple()
         >>> identification = AmbSystemIdentification(rotor)
         >>> models, time_data, frequency_data = {}, {}, {}
-        >>> frequency_response = {}
         >>> fit = {"time": {}, "freq": {}}
         >>> identification._run_amb_tf_reduction_identification(
         ...     num_modes=10,
@@ -344,7 +383,6 @@ class AmbSystemIdentification:
         ...     time_data=time_data,
         ...     fit=fit,
         ...     frequency_data=frequency_data,
-        ...     frequency_response=frequency_response,
         ... )
         >>> len(models) == 2
         True
@@ -359,7 +397,6 @@ class AmbSystemIdentification:
             dt = next(iter(user_disturbances.values()))[2]
         else:
             dt = kwargs.get("dt", 1e-3)
-        time_to_converge = kwargs.get("time_to_converge", 1.0)
         disturbance_changing_time = kwargs.get("disturbance_changing_time", 0.5)
         disturbance_steady_time = kwargs.get("disturbance_steady_time", 5)
         disturbance_n_steps = kwargs.get("disturbance_n_steps", 60)
@@ -370,7 +407,6 @@ class AmbSystemIdentification:
         time_data = kwargs["time_data"]
         fit = kwargs["fit"]
         frequency_data = kwargs["frequency_data"]
-        frequency_response = kwargs["frequency_response"]
         rng = _make_rng(kwargs.get("seed", 0))
 
         # Build the full-order and reduced rotor models for comparison.
@@ -384,14 +420,9 @@ class AmbSystemIdentification:
         original_model = original_model_builder.build_model()
         reduced_model = reduced_model_builder.build_model()
 
-        # Evaluate the full model over the requested logarithmic frequency range.
+        # Evaluate the effective open-loop responses over the requested logarithmic
+        # frequency range.
         omega = np.logspace(np.log10(omega_min), np.log10(omega_max), num_freqs)
-        original_mag, original_phase, _ = ct.frequency_response(original_model, omega)
-
-        # Reconstruct the complex open-loop FRF and normalize the SISO shape to MIMO axes.
-        original_fr = np.squeeze(original_mag * np.exp(1j * original_phase))
-        if original_fr.ndim == 1:
-            original_fr = original_fr[None, None, :]
 
         ambs = get_ambs(self.rotor)
         channel_keys = [self._amb_axis_key(ambs, i) for i in range(2 * len(ambs))]
@@ -411,47 +442,27 @@ class AmbSystemIdentification:
         # The aligned curves are the effective open-loop responses G_eff of each
         # model, obtained as in "freq" and "time": the closed-loop FRF T = Y / D is
         # converted to G = -T / (C (1 + T)).
-        effective_fr = self._effective_open_loop_fr(
+        effective_freq = self._effective_open_loop_freq(
             full_output, controllers, omega, n_axes
         )
-        reduced_effective_fr = self._effective_open_loop_fr(
+        reduced_effective_freq = self._effective_open_loop_freq(
             reduced_output, controllers, omega, n_axes
         )
 
-        # Group every original-model response by input, including all outputs.
-        for input_index, input_key in enumerate(channel_keys):
-            output_responses = {}
-            for output_index, output_key in enumerate(channel_keys):
-                magnitude = np.asarray(original_mag)[output_index, input_index, :]
-                phase = np.asarray(original_phase)[output_index, input_index, :]
-                response = original_fr[output_index, input_index, :]
-                output_responses[output_key] = {
-                    "f": frequency_hz,
-                    "abs_fr": magnitude,
-                    "phase_fr": phase,
-                    "fr": response,
-                }
-
-                # Compare only aligned input/output channels for the summary plot.
-                if output_index == input_index:
-                    measured_fr = effective_fr[input_index]
-                    model_fr = reduced_effective_fr[input_index]
-                    fit_freq = self._frequency_response_fitness(measured_fr, model_fr)
-
-                    # Match the data-driven frequency plot's measured/model fields.
-                    fit["freq"][input_key] = fit_freq
-                    abs_fr, phase_fr = compute_abs_phase(measured_fr)
-                    model_abs_fr, model_phase_fr = compute_abs_phase(model_fr)
-                    frequency_data[input_key] = {
-                        "f": frequency_hz,
-                        "abs_fr": abs_fr,
-                        "phase_fr": phase_fr,
-                        "fr": measured_fr,
-                        "model_magnitude": model_abs_fr,
-                        "model_phase": model_phase_fr,
-                    }
-
-            frequency_response[input_key] = {"outputs": output_responses}
+        for index, input_key in enumerate(channel_keys):
+            measured_freq = effective_freq[index]
+            model_freq = reduced_effective_freq[index]
+            fit["freq"][input_key] = fit_percent(measured_freq, model_freq)
+            abs_freq, phase_freq = compute_abs_phase(measured_freq)
+            model_abs_freq, model_phase_freq = compute_abs_phase(model_freq)
+            frequency_data[input_key] = {
+                "f": frequency_hz,
+                "abs_freq": abs_freq,
+                "phase_freq": phase_freq,
+                "freq": measured_freq,
+                "model_magnitude": model_abs_freq,
+                "model_phase": model_phase_freq,
+            }
 
         # Keep both models available on the returned identification result.
         models["reduced_model"] = reduced_model
@@ -476,47 +487,36 @@ class AmbSystemIdentification:
                 for _ in channel_keys
             ]
         num_samples = min(len(disturbance) for _, disturbance in disturbances)
-        t_ident = disturbances[0][0][:num_samples]
-        d_ident = np.column_stack(
+        t_time = disturbances[0][0][:num_samples]
+        d_time = np.column_stack(
             [disturbance[:num_samples] for _, disturbance in disturbances]
         )
 
         # Simulate each plant in its own feedback loop with the same disturbance.
-        full_response = zoh_forced_response(full_output, t_ident, d_ident.T)
+        full_response = zoh_forced_response(full_output, t_time, d_time.T)
 
-        reduced_response = zoh_forced_response(reduced_output, t_ident, d_ident.T)
+        reduced_response = zoh_forced_response(reduced_output, t_time, d_time.T)
 
         n_axes = len(channel_keys)
         measured_displacements = np.asarray(full_response)[:n_axes, :].T
         reduced_displacements = np.asarray(reduced_response)[:n_axes, :].T
         reduced_currents = np.asarray(reduced_response)[n_axes:, :].T
 
-        # Discard the initial transient when requested and save aligned channels.
-        keep = (
-            np.ones(t_ident.size, dtype=bool)
-            if time_to_converge is None
-            else t_ident >= time_to_converge
-        )
-        t_ident = t_ident[keep]
-        d_ident = d_ident[keep, :]
-        measured_displacements = measured_displacements[keep, :]
-        reduced_displacements = reduced_displacements[keep, :]
-        reduced_currents = reduced_currents[keep, :]
-
+        # Save the aligned channels of the complete record.
         for index, key in enumerate(channel_keys):
             measured = measured_displacements[:, index]
             predicted = reduced_displacements[:, index]
-            fit["time"][key] = self._frequency_response_fitness(measured, predicted)
+            fit["time"][key] = fit_percent(measured, predicted)
             time_data[key] = {
-                "t_ident": t_ident,
-                "d_ident": d_ident[:, index],
-                "current_ident": reduced_currents[:, index],
-                "disp_ident": measured,
-                "model_output_ident": predicted,
+                "t_time": t_time,
+                "d_time": d_time[:, index],
+                "current_time": reduced_currents[:, index],
+                "disp_time": measured,
+                "model_output_time": predicted,
             }
 
     @staticmethod
-    def _effective_open_loop_fr(closed_loop, controllers, omega, n_axes):
+    def _effective_open_loop_freq(closed_loop, controllers, omega, n_axes):
         """Return the effective open-loop FRF ``G_eff`` of each axis.
 
         ``closed_loop`` takes the sensor disturbances as inputs and returns the
@@ -542,13 +542,12 @@ class AmbSystemIdentification:
             Complex ``G_eff`` with shape ``(n_axes, len(omega))``.
         """
         mag, phase, _ = ct.frequency_response(closed_loop, omega)
-        closed_fr = np.asarray(mag) * np.exp(1j * np.asarray(phase))
+        closed_freq = np.asarray(mag) * np.exp(1j * np.asarray(phase))
         effective = np.empty((n_axes, omega.size), dtype=complex)
         for i in range(n_axes):
-            ctrl_mag, ctrl_phase, _ = ct.frequency_response(controllers[i], omega)
-            controller_fr = np.squeeze(ctrl_mag * np.exp(1j * ctrl_phase))
-            T = closed_fr[i, i, :]
-            effective[i] = -T / (controller_fr * (1 + T))
+            effective[i] = _effective_open_loop_response(
+                closed_freq[i, i, :], controllers[i], omega
+            )
         return effective
 
     @staticmethod
@@ -603,23 +602,54 @@ class AmbSystemIdentification:
         D = np.vstack((D_p @ G_d, G_d))
         return _balanced_ss(ct.ss(A, B, C, D))
 
-    # TODO: Reduzir a complexidade cognitiva desse método
     def _run_amb_tf_data_driven_identification(self, method, **kwargs):
         """Run the data-driven identification of ``"time"`` or ``"freq"``.
 
         The parameters and the returned data are described in
         :meth:`ross.Rotor.run_amb_system_identification`.
         """
+        settings = self._data_driven_settings(method, kwargs)
+        identify_axis = (
+            self._identify_axis_time if method == "time" else self._identify_axis_freq
+        )
+        models = kwargs["models"]
+        time_data = kwargs["time_data"]
+        fit = kwargs["fit"]
+        frequency_data = kwargs["frequency_data"]
+
+        ambs = get_ambs(self.rotor)
+        for index in range(2 * len(ambs)):
+            key = self._amb_axis_key(ambs, index)
+            t, d, band = self._identification_disturbance(key, settings)
+            record = identify_axis(index, t, d, band, ambs, settings)
+            models[key] = record["model"]
+            fit["time"][key] = record["fit_time"]
+            fit["freq"][key] = record["fit_freq"]
+            time_data[key] = record["time_data"]
+            frequency_data[key] = record["frequency_data"]
+
+    @staticmethod
+    def _data_driven_settings(method, kwargs):
+        """Collect the options shared by every direction of ``"time"`` or ``"freq"``.
+
+        Parameters
+        ----------
+        method : str
+            ``"time"`` or ``"freq"``.
+        kwargs : dict
+            Keyword arguments of :meth:`run_amb_system_identification`.
+
+        Returns
+        -------
+        _DataDrivenSettings
+            Options resolved from ``kwargs`` and from the defaults of the method.
+        """
         is_time = method == "time"
-        is_freq = method == "freq"
         user_disturbances = kwargs.get("user_disturbances")
         if user_disturbances:
             dt = next(iter(user_disturbances.values()))[2]
         else:
             dt = kwargs.get("dt", 1e-4 if is_time else 1e-3)
-        speed = kwargs.get("speed", 0)
-        time_to_converge = kwargs.get("time_to_converge", 1.0)
-        num_modes = kwargs.get("num_modes", 10)
         # Fast transitions keep the energy of the data in the chirp range.
         # One generator for the whole run, so every pseudo-random disturbance is
         # drawn in a fixed order from the same seed.
@@ -631,19 +661,16 @@ class AmbSystemIdentification:
             "step_amplitude": kwargs.get("disturbance_step_amplitude", 10e-6),
             "seed": rng,
         }
-        disturbance_chirp_amplitude = kwargs.get("disturbance_chirp_amplitude", 10e-6)
-        disturbance_chirp_min_frequency = kwargs.get(
-            "disturbance_chirp_min_frequency", 1.0
-        )
-        disturbance_chirp_max_frequency = kwargs.get(
-            "disturbance_chirp_max_frequency", 1000
-        )
+        chirp_amplitude = kwargs.get("disturbance_chirp_amplitude", 10e-6)
+        chirp_min_frequency = kwargs.get("disturbance_chirp_min_frequency", 1.0)
+        chirp_max_frequency = kwargs.get("disturbance_chirp_max_frequency", 1000)
+        duration = kwargs.get("disturbance_chirp_duration")
+        time_chirp_duration = TIME_CHIRP_DURATION if duration is None else duration
         # With a user disturbance, the band is given explicitly or estimated per axis.
         band_explicit = (
             kwargs.get("disturbance_chirp_min_frequency") is not None
             and kwargs.get("disturbance_chirp_max_frequency") is not None
         )
-        band_threshold_db = kwargs.get("disturbance_band_threshold_db", -40.0)
         if is_time:
             ident_disturbance_kwargs = prbs_kwargs
             identify_kwargs = {
@@ -651,286 +678,263 @@ class AmbSystemIdentification:
                 "n_zeros": kwargs["n_zeros"],
                 **{name: kwargs[name] for name in TIME_TFEST_OPTIONS if name in kwargs},
             }
-        elif is_freq:
+        else:
             ident_disturbance_kwargs = {
-                "duration": kwargs.get("disturbance_chirp_duration"),
-                "amplitude": disturbance_chirp_amplitude,
-                "min_frequency": disturbance_chirp_min_frequency,
-                "max_frequency": disturbance_chirp_max_frequency,
+                "duration": duration,
+                "amplitude": chirp_amplitude,
+                "min_frequency": chirp_min_frequency,
+                "max_frequency": chirp_max_frequency,
             }
             identify_kwargs = {
                 "n_poles": kwargs["n_poles"],
                 "n_zeros": kwargs["n_zeros"],
-                "min_frequency": disturbance_chirp_min_frequency,
-                "max_frequency": disturbance_chirp_max_frequency,
                 **{name: kwargs[name] for name in TFEST_OPTIONS if name in kwargs},
             }
-        models = kwargs["models"]
-        time_data = kwargs["time_data"]
-        fit = kwargs["fit"]
-        frequency_data = kwargs["frequency_data"]
-        frequency_response = kwargs.setdefault("frequency_response", {})
+        return _DataDrivenSettings(
+            method=method,
+            dt=dt,
+            speed=kwargs.get("speed", 0),
+            num_modes=kwargs.get("num_modes", 10),
+            ident_disturbance_kwargs=ident_disturbance_kwargs,
+            prbs_kwargs=prbs_kwargs,
+            identify_kwargs=identify_kwargs,
+            chirp_amplitude=chirp_amplitude,
+            chirp_min_frequency=chirp_min_frequency,
+            chirp_max_frequency=chirp_max_frequency,
+            time_chirp_duration=time_chirp_duration,
+            band_explicit=band_explicit,
+            band_threshold_db=kwargs.get("disturbance_band_threshold_db", -40.0),
+            user_disturbances=user_disturbances,
+        )
 
-        ambs = get_ambs(self.rotor)
-        n_ambs = len(ambs)
-        n_axes = 2 * n_ambs
+    def _identification_disturbance(self, key, settings):
+        """Return the identification disturbance and its band for one direction.
 
-        time_chirp_duration = kwargs.get("disturbance_chirp_duration")
-        if time_chirp_duration is None:
-            time_chirp_duration = TIME_CHIRP_DURATION
-        chirp_time = np.arange(round(time_chirp_duration / dt)) * dt
+        Returns
+        -------
+        tuple
+            ``(t, d, band)``: the time vector, the disturbance and the frequency
+            band, in Hz, that the fit covers.
+        """
+        if settings.user_disturbances:
+            t, d, _ = settings.user_disturbances[key]
+            return t, d, self._user_disturbance_band(key, t, d, settings)
+        t, d = get_ident_disturbance(
+            settings.dt, settings.method, **settings.ident_disturbance_kwargs
+        )
+        return t, d, (settings.chirp_min_frequency, settings.chirp_max_frequency)
 
-        for i in range(n_axes):
-            key = self._amb_axis_key(ambs, i)
-            if user_disturbances:
-                # The user's disturbance replaces the generated identification signal.
-                t_ident, d_ident, _ = user_disturbances[key]
-                if band_explicit:
-                    band = (
-                        disturbance_chirp_min_frequency,
-                        disturbance_chirp_max_frequency,
-                    )
-                else:
-                    band = estimate_excitation_band(t_ident, d_ident, band_threshold_db)
-                    if is_time:
-                        # The FRF of "time" comes from the generated chirp, so the fit
-                        # stays inside the chirp range.
-                        band = (
-                            max(band[0], disturbance_chirp_min_frequency),
-                            min(band[1], disturbance_chirp_max_frequency),
-                        )
-                    if band[0] >= band[1]:
-                        raise ValueError(
-                            f"The excitation band of '{key}' does not overlap the fit "
-                            "range. Set 'disturbance_chirp_min_frequency' and "
-                            "'disturbance_chirp_max_frequency'."
-                        )
-                    warn(
-                        f"Frequency band used for '{key}': {band[0]:g} Hz to "
-                        f"{band[1]:g} Hz (estimated, threshold {band_threshold_db:g} dB)."
-                    )
-                if band[1] > 0.5 / dt:
-                    warn(
-                        f"The frequency band of '{key}' reaches {band[1]:g} Hz, "
-                        f"above the Nyquist frequency {0.5 / dt:g} Hz."
-                    )
-            else:
-                # Compute the disturbance used to determine the time response for identification.
-                t_ident, d_ident = get_ident_disturbance(
-                    dt, method, **ident_disturbance_kwargs
-                )
+    @staticmethod
+    def _user_disturbance_band(key, t, d, settings):
+        """Return the frequency band, in Hz, of a user disturbance.
+
+        The band is the one given by the user or, if it is not given, the band
+        estimated from the disturbance. For ``"time"``, an estimated band is
+        restricted to the chirp range. A warning reports the band used and a band
+        above the Nyquist frequency.
+        """
+        if settings.band_explicit:
+            band = (settings.chirp_min_frequency, settings.chirp_max_frequency)
+        else:
+            band = estimate_excitation_band(t, d, settings.band_threshold_db)
+            if settings.method == "time":
+                # The FRF of "time" comes from the generated chirp, so the fit
+                # stays inside the chirp range.
                 band = (
-                    disturbance_chirp_min_frequency,
-                    disturbance_chirp_max_frequency,
+                    max(band[0], settings.chirp_min_frequency),
+                    min(band[1], settings.chirp_max_frequency),
                 )
-            if is_freq:
-                identify_kwargs_axis = {
-                    **identify_kwargs,
-                    "min_frequency": band[0],
-                    "max_frequency": band[1],
-                }
-            else:
-                identify_kwargs_axis = identify_kwargs
-            t_fr = chirp_time.copy() if is_time else t_ident.copy()
-
-            # Determine the time response for identification.
-            response_ident = self._simulate_axis_disturbance(
-                i, t_ident, d_ident, speed, num_modes
+            if band[0] >= band[1]:
+                raise ValueError(
+                    f"The excitation band of '{key}' does not overlap the fit "
+                    "range. Set 'disturbance_chirp_min_frequency' and "
+                    "'disturbance_chirp_max_frequency'."
+                )
+            warn(
+                f"Frequency band used for '{key}': {band[0]:g} Hz to "
+                f"{band[1]:g} Hz (estimated, threshold "
+                f"{settings.band_threshold_db:g} dB)."
             )
-            if is_time:
-                # A zero initial state is assumed, so the complete record is fitted.
-                current_ident = response_ident.I[:, i]
-                disp_ident = response_ident.v_amb[:, i]
-            else:
-                t_ident, d_ident, current_ident, displacements_ident = self._trim(
-                    time_to_converge,
-                    t_ident,
-                    d_ident,
-                    response_ident.I[:, i],
-                    response_ident.v_amb,
-                )
-                disp_ident = displacements_ident[:, i]
-
-            # Identify the model.
-            amb_system_identification = SystemIdentification(
-                i_ref=current_ident,
-                y_ref=disp_ident,
-                t_ref=t_ident,
-                d_ref=d_ident,
-                bearing=ambs[i // 2],
+        nyquist = 0.5 / settings.dt
+        if band[1] > nyquist:
+            warn(
+                f"The frequency band of '{key}' reaches {band[1]:g} Hz, "
+                f"above the Nyquist frequency {nyquist:g} Hz."
             )
-            model, fit_identify, model_output_ident = (
-                amb_system_identification.identify(
-                    method=method, **identify_kwargs_axis
-                )
-            )
+        return band
 
-            if is_time:
-                # The samples before time_to_converge are cut after the fit.
-                (
-                    t_ident,
-                    d_ident,
-                    current_ident,
-                    disp_ident,
-                    model_output_ident,
-                ) = self._trim(
-                    time_to_converge,
-                    t_ident,
-                    d_ident,
-                    current_ident,
-                    disp_ident,
-                    model_output_ident,
-                )
-                if t_ident.size == 0:
-                    raise ValueError(
-                        "'time_to_converge' removes all the identification samples."
-                    )
-                fit_time = self._frequency_response_fitness(
-                    disp_ident, model_output_ident
-                )
+    def _simulate_record(self, index, t, d, settings):
+        """Simulate one direction and return its current and displacement records.
 
-            if is_freq:
-                # The identification experiment is already a chirp, so it also
-                # provides the frequency-domain data.
-                t_fr, d_fr = t_ident, d_ident
-                current_fr, displacements_fr = current_ident, displacements_ident
+        Returns
+        -------
+        tuple
+            ``(current, disp)`` of the direction ``index``, over every sample of ``t``.
+        """
+        response = self._simulate_axis_disturbance(
+            index, t, d, settings.speed, settings.num_modes
+        )
+        return response.I[:, index], response.v_amb[:, index]
 
-                # Validate the model in the time domain with another disturbance.
-                t_val, d_val = get_prbs_ident_disturbance(dt, **prbs_kwargs)
-                response_val = self._simulate_axis_disturbance(
-                    i, t_val, d_val, speed, num_modes
-                )
-                # Trim only after simulating the model, so that the rotor and the
-                # model start from the same initial condition.
-                model_output_val = amb_system_identification.simulate_closed_loop(
-                    model, t_val, d_val
-                )
-                (
-                    t_ident,
-                    d_ident,
-                    current_ident,
-                    disp_ident,
-                    model_output_ident,
-                ) = self._trim(
-                    time_to_converge,
-                    t_val,
-                    d_val,
-                    response_val.I[:, i],
-                    response_val.v_amb[:, i],
-                    model_output_val,
-                )
-                if t_ident.size == 0:
-                    raise ValueError(
-                        "The validation disturbance is shorter than "
-                        "'time_to_converge'. Increase 'disturbance_n_steps' or "
-                        "'disturbance_steady_time'."
-                    )
-                fit_time = self._frequency_response_fitness(
-                    disp_ident, model_output_ident
-                )
-                print(
-                    f"Time-domain validation (PRBS) of {key}: "
-                    f"fitness = {fit_time:.4f}"
-                )
-            else:
-                # Compute the disturbance used to determine the time response for the frequency response.
-                d_fr = disturbance_chirp_amplitude * chirp(
-                    t_fr,
-                    f0=disturbance_chirp_min_frequency,
-                    f1=disturbance_chirp_max_frequency,
-                    t1=float(t_fr[-1]),
-                    method="logarithmic",
-                    phi=-90,
-                )
-                response_fr = self._simulate_axis_disturbance(
-                    i, t_fr, d_fr, speed, num_modes
-                )
-                t_fr, d_fr, current_fr, displacements_fr = self._trim(
-                    time_to_converge,
-                    t_fr,
-                    d_fr,
-                    response_fr.I[:, i],
-                    response_fr.v_amb,
-                )
+    def _identify_axis_time(self, index, t, d, band, ambs, settings):
+        """Identify one direction with ``"time"``.
 
-            output_frequency_responses = {}
-            for output_index in range(n_axes):
-                output_key = self._amb_axis_key(ambs, output_index)
-                disp_fr_output = displacements_fr[:, output_index]
-                f_output, abs_output, phase_output, fr_output, _ = compute_freq_resp(
-                    t_fr, disp_fr_output, current_fr
-                )
-                output_frequency_responses[output_key] = {
-                    "f": f_output,
-                    "abs_fr": abs_output,
-                    "phase_fr": phase_output,
-                    "fr": fr_output,
-                }
+        The whole record is fitted. The frequency response comes from a separate
+        chirp, and is stored as the effective open-loop response ``G_eff`` of the
+        direction.
 
-            disp_fr = displacements_fr[:, i]
-            if is_freq:
-                # The measured curve is the open-loop response G_eff that the
-                # fit used, within the chirp band. It is not Y/I.
-                f = amb_system_identification.freq_data["f"]
-                fr = amb_system_identification.freq_data["open_loop_fr"]
-                abs_fr, phase_fr = compute_abs_phase(fr)
-                fit_freq = fit_identify
-            else:
-                # Same path as "freq": the closed-loop response T = Y / D to the
-                # chirp, converted to the open-loop plant G = -T / (C (1 + T)).
-                f_t, _, _, T_fr, _ = compute_freq_resp(t_fr, disp_fr, d_fr)
-                # Same band as "freq": outside the chirp band the response is only
-                # numerical noise, so it is not stored.
-                in_range = (f_t > 0) & (f_t >= band[0]) & (f_t <= band[1])
-                f = f_t[in_range]
-                T_fr = T_fr[in_range]
-                ctrl_mag, ctrl_phase, _ = ct.frequency_response(
-                    ambs[i // 2].get_analog_controller(), 2 * np.pi * f
-                )
-                controller_fr = np.atleast_1d(
-                    np.squeeze(ctrl_mag * np.exp(1j * ctrl_phase))
-                )
-                fr = -T_fr / (controller_fr * (1 + T_fr))
-                abs_fr, phase_fr = compute_abs_phase(fr)
+        Returns
+        -------
+        dict
+            Keys ``model``, ``fit_time``, ``fit_freq``, ``time_data`` and
+            ``frequency_data``, as stored by
+            :meth:`_run_amb_tf_data_driven_identification`.
+        """
+        amb = ambs[index // 2]
+        current, disp = self._simulate_record(index, t, d, settings)
+        system = SystemIdentification(
+            i_ref=current, y_ref=disp, t_ref=t, d_ref=d, bearing=amb
+        )
+        model, fit_time, model_output = system.identify(
+            method="time", **settings.identify_kwargs
+        )
 
-            model_magnitude, model_phase, _ = ct.frequency_response(
-                model, 2 * np.pi * f
-            )
-            model_fr = np.squeeze(model_magnitude * np.exp(1j * model_phase))
-            if not is_freq:
-                # For "time", the response outside the chirp range is only noise.
-                fit_range = (f >= band[0]) & (f <= band[1])
-                fit_freq = self._frequency_response_fitness(
-                    fr[fit_range], model_fr[fit_range]
-                )
+        chirp_time = np.arange(round(settings.time_chirp_duration / settings.dt))
+        t_chirp = chirp_time * settings.dt
+        d_chirp = settings.chirp_amplitude * chirp(
+            t_chirp,
+            f0=settings.chirp_min_frequency,
+            f1=settings.chirp_max_frequency,
+            t1=float(t_chirp[-1]),
+            method="logarithmic",
+            phi=-90,
+        )
+        current_chirp, disp_chirp = self._simulate_record(
+            index, t_chirp, d_chirp, settings
+        )
+        f_t, _, _, closed_loop, _ = compute_freq_resp(t_chirp, disp_chirp, d_chirp)
+        # Same band as "freq": outside the chirp band the response is only numerical
+        # noise, so it is not stored.
+        in_range = (f_t > 0) & (f_t >= band[0]) & (f_t <= band[1])
+        f = f_t[in_range]
+        freq = _effective_open_loop_response(
+            closed_loop[in_range], amb.get_analog_controller(), 2 * np.pi * f
+        )
+        frequency_data, model_freq = self._frequency_data(
+            t_chirp, d_chirp, current_chirp, disp_chirp, band, f, freq, model
+        )
+        # Every point of f lies in the band, so the whole curve is fitted.
+        fit_freq = fit_percent(freq, model_freq)
 
-            # Store the computed data.
-            key = self._amb_axis_key(ambs, i)
-            models[key] = model
-            fit["time"][key] = fit_time
-            fit["freq"][key] = fit_freq
-            time_data[key] = {
-                "t_ident": t_ident,
-                "d_ident": d_ident,
-                "current_ident": current_ident,
-                "disp_ident": disp_ident,
-                "model_output_ident": model_output_ident,
-            }
-            frequency_data[key] = {
-                "t_fr": t_fr,
-                "d_fr": d_fr,
-                "current_fr": current_fr,
-                "disp_fr": disp_fr,
-                "f": f,
-                "abs_fr": abs_fr,
-                "phase_fr": phase_fr,
-                "fr": fr,
-                "model_magnitude": np.squeeze(model_magnitude),
-                "model_phase": np.squeeze(model_phase),
-            }
-            if user_disturbances:
-                frequency_data[key]["fit_band"] = band
-            frequency_response[key] = {"outputs": output_frequency_responses}
+        return {
+            "model": model,
+            "fit_time": fit_time,
+            "fit_freq": fit_freq,
+            "time_data": {
+                "t_time": t,
+                "d_time": d,
+                "current_time": current,
+                "disp_time": disp,
+                "model_output_time": model_output,
+            },
+            "frequency_data": frequency_data,
+        }
+
+    def _identify_axis_freq(self, index, t, d, band, ambs, settings):
+        """Identify one direction with ``"freq"`` and validate it in the time domain.
+
+        The whole record is fitted, and the identification chirp gives the frequency
+        data. The model is then checked with a PRBS disturbance, whose fitness is
+        stored as the ``"time"`` fitness of the direction.
+
+        Returns
+        -------
+        dict
+            Keys ``model``, ``fit_time``, ``fit_freq``, ``time_data`` and
+            ``frequency_data``, as stored by
+            :meth:`_run_amb_tf_data_driven_identification`.
+        """
+        amb = ambs[index // 2]
+        key = self._amb_axis_key(ambs, index)
+        current, disp = self._simulate_record(index, t, d, settings)
+        system = SystemIdentification(
+            i_ref=current, y_ref=disp, t_ref=t, d_ref=d, bearing=amb
+        )
+        identify_kwargs = {
+            **settings.identify_kwargs,
+            "min_frequency": band[0],
+            "max_frequency": band[1],
+        }
+        model, fit_freq, _ = system.identify(method="freq", **identify_kwargs)
+
+        f = system.freq_data["f"]
+        freq = system.freq_data["open_loop_freq"]
+        frequency_data, _ = self._frequency_data(
+            t, d, current, disp, band, f, freq, model
+        )
+
+        # Validate the model in the time domain with another disturbance.
+        t_val, d_val = get_prbs_ident_disturbance(settings.dt, **settings.prbs_kwargs)
+        current_val, disp_val = self._simulate_record(index, t_val, d_val, settings)
+        model_output_val = system.simulate_closed_loop(model, t_val, d_val)
+        fit_time = fit_percent(disp_val, model_output_val)
+        warn(f"Time-domain validation (PRBS) of {key}: fitness = {fit_time:.4f}")
+
+        return {
+            "model": model,
+            "fit_time": fit_time,
+            "fit_freq": fit_freq,
+            "time_data": {
+                "t_time": t_val,
+                "d_time": d_val,
+                "current_time": current_val,
+                "disp_time": disp_val,
+                "model_output_time": model_output_val,
+            },
+            "frequency_data": frequency_data,
+        }
+
+    @staticmethod
+    def _frequency_data(t, d, current, disp, band, f, freq, model):
+        """Return the ``frequency_data`` entry of one direction and the model FRF.
+
+        Parameters
+        ----------
+        t, d, current, disp : numpy.ndarray
+            Time, disturbance, current and displacement of the record that gives the
+            frequency data.
+        band : tuple of float
+            Frequency band, in Hz, of the fit.
+        f : numpy.ndarray
+            Frequencies, in Hz, of the frequency data.
+        freq : numpy.ndarray
+            Complex effective open-loop response ``G_eff`` at ``f``.
+        model : control.TransferFunction
+            Identified model of the direction.
+
+        Returns
+        -------
+        tuple
+            The dictionary stored in ``frequency_data`` and the complex response of
+            ``model`` at ``f``.
+        """
+        model_magnitude, model_phase, _ = ct.frequency_response(model, 2 * np.pi * f)
+        model_freq = np.squeeze(model_magnitude * np.exp(1j * model_phase))
+        abs_freq, phase_freq = compute_abs_phase(freq)
+        data = {
+            "t_freq": t,
+            "d_freq": d,
+            "current_freq": current,
+            "disp_freq": disp,
+            "f": f,
+            "abs_freq": abs_freq,
+            "phase_freq": phase_freq,
+            "freq": freq,
+            "model_magnitude": np.squeeze(model_magnitude),
+            "model_phase": np.squeeze(model_phase),
+            "fit_band": band,
+        }
+        return data, model_freq
 
     def _simulate_axis_disturbance(self, axis, t, d, speed, num_modes):
         """Simulate the rotor with a sensor disturbance applied to a single axis."""
@@ -946,28 +950,8 @@ class AmbSystemIdentification:
         )
 
     @staticmethod
-    def _trim(time_to_converge, t, *signals):
-        """Discard the samples before ``time_to_converge``, if it is not None."""
-        if time_to_converge is None:
-            return (t, *signals)
-        keep = t >= time_to_converge
-        return (t[keep], *(signal[keep] for signal in signals))
-
-    @staticmethod
     def _amb_axis_key(ambs, index):
         """Return the existing direction key for a magnetic-bearing axis."""
         amb = ambs[index // 2]
         axis = "v" if index % 2 else "w"
         return f"{amb.tag} - {axis}"
-
-    @staticmethod
-    def _frequency_response_fitness(reference, prediction):
-        """Calculate frequency-domain fitness for complex FRF values."""
-        reference = np.asarray(reference)
-        prediction = np.asarray(prediction)
-        reference_norm = np.linalg.norm(reference - np.mean(reference))
-        if reference_norm == 0:
-            return 0.0
-        return float(
-            100 * (1 - np.linalg.norm(reference - prediction) / reference_norm)
-        )

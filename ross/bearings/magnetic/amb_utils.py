@@ -1,3 +1,15 @@
+"""Helpers for the magnetic bearings of a rotor.
+
+This module reads the magnetic bearings of a rotor and provides the helpers of the
+active magnetic bearing simulations. It also provides the numerical helpers shared by
+the identification: the fit in percent, the balancing of state-space systems, and the
+zero-order-hold discretization and simulation.
+"""
+
+import numpy as np
+from numba import njit
+from scipy.linalg import expm, matrix_balance
+
 from ross import MagneticBearingElement
 
 
@@ -196,3 +208,185 @@ def print_progress(step, time_step, progress_interval, force_x, force_y, tag):
     time_progress_ratio = (step * time_step) / progress_interval
     if abs(time_progress_ratio - round(time_progress_ratio)) < 1e-9:
         print(f"Force x / y (N): {force_x:.6f} / {force_y:.6f} ({tag})")
+
+
+def fit_percent(reference, prediction):
+    """Return the fit of a prediction to a reference, in percent.
+
+    The fit is ``100 * (1 - norm(reference - prediction) / norm(reference -
+    mean(reference)))``, the definition of the MATLAB "Fit to estimation data".
+    It is 100 for a perfect prediction and can be negative when the prediction is
+    worse than the mean of the reference. Complex values are allowed.
+
+    Parameters
+    ----------
+    reference : array_like
+        Measured values, real or complex.
+    prediction : array_like
+        Model values at the same points as ``reference``.
+
+    Returns
+    -------
+    float
+        Fit in percent. It is 0.0 when the reference has no variation, because the
+        fit is undefined there.
+
+    Examples
+    --------
+    >>> fit_percent(np.array([1.0, 2.0, 4.0]), np.array([1.0, 2.0, 4.0]))
+    100.0
+    >>> fit_percent(np.ones(3), np.zeros(3))
+    0.0
+    """
+    reference = np.asarray(reference)
+    prediction = np.asarray(prediction)
+    deviation = np.linalg.norm(reference - np.mean(reference))
+    if deviation == 0:
+        return 0.0
+    return float(100 * (1 - np.linalg.norm(reference - prediction) / deviation))
+
+
+def balance_state_space(A, B, C):
+    """Return a diagonally balanced realization of a state-space system.
+
+    The balancing is the diagonal similarity ``D^-1 A D`` chosen by
+    ``scipy.linalg.matrix_balance``. The input-output map does not change, but the
+    spread of the coefficients is reduced, which improves the matrix exponentials
+    used by :func:`zoh_discretize`.
+
+    Parameters
+    ----------
+    A : array_like, shape (n, n)
+        State matrix.
+    B : array_like, shape (n, m)
+        Input matrix.
+    C : array_like, shape (p, n)
+        Output matrix.
+
+    Returns
+    -------
+    A_b, B_b, C_b : numpy.ndarray
+        Balanced matrices, ``D^-1 A D``, ``D^-1 B`` and ``C D``.
+    scale : numpy.ndarray
+        Diagonal of ``D``. An initial state ``x0`` becomes ``x0 / scale`` in the
+        balanced coordinates.
+
+    Examples
+    --------
+    >>> A = np.array([[-1.0, 100.0], [0.0, -2.0]])
+    >>> B = np.array([[1.0], [1.0]])
+    >>> C = np.array([[1.0, 0.0]])
+    >>> A_b, B_b, C_b, scale = balance_state_space(A, B, C)
+    >>> bool(np.allclose(np.linalg.eigvals(A_b), np.linalg.eigvals(A)))
+    True
+    """
+    A = np.asarray(A, dtype=float)
+    B = np.asarray(B, dtype=float)
+    C = np.asarray(C, dtype=float)
+    _, (scale, _) = matrix_balance(A, permute=False, separate=True)
+    A_b = A * scale[None, :] / scale[:, None]
+    return A_b, B / scale[:, None], C * scale[None, :], scale
+
+
+def zoh_discretize(A, B, dt):
+    """Return the exact zero-order-hold discretization of a continuous system.
+
+    The discrete model ``x[k+1] = Ad x[k] + Bd u[k]`` takes the input ``u[k]`` as
+    constant over the sampling interval ``dt``. ``Ad`` and ``Bd`` are the blocks of
+    the exponential of ``[[A dt, B dt], [0, 0]]``.
+
+    Parameters
+    ----------
+    A : numpy.ndarray, shape (n, n)
+        State matrix of the continuous system.
+    B : numpy.ndarray, shape (n, m)
+        Input matrix of the continuous system.
+    dt : float
+        Sampling interval, in seconds.
+
+    Returns
+    -------
+    Ad : numpy.ndarray, shape (n, n)
+        Discrete state matrix.
+    Bd : numpy.ndarray, shape (n, m)
+        Discrete input matrix.
+
+    Examples
+    --------
+    >>> Ad, Bd = zoh_discretize(np.array([[0.0]]), np.array([[1.0]]), 0.5)
+    >>> float(Ad[0, 0]), float(Bd[0, 0])
+    (1.0, 0.5)
+    """
+    n, m = B.shape
+    augmented = np.zeros((n + m, n + m))
+    augmented[:n, :n] = A * dt
+    augmented[:n, n:] = B * dt
+    exponential = expm(augmented)
+    return exponential[:n, :n], exponential[:n, n:]
+
+
+@njit
+def _zoh_kernel(Ad, Bd, C, D, U, x0):
+    """Sample-by-sample simulation of a discrete system, compiled with Numba."""
+    n = Ad.shape[0]
+    p = C.shape[0]
+    m = U.shape[0]
+    N = U.shape[1]
+    y = np.empty((p, N))
+    x = x0.copy()
+    x_next = np.empty(n)
+    for k in range(N):
+        for i in range(p):
+            acc = 0.0
+            for j in range(n):
+                acc += C[i, j] * x[j]
+            for j in range(m):
+                acc += D[i, j] * U[j, k]
+            y[i, k] = acc
+        for i in range(n):
+            acc = 0.0
+            for j in range(n):
+                acc += Ad[i, j] * x[j]
+            for j in range(m):
+                acc += Bd[i, j] * U[j, k]
+            x_next[i] = acc
+        for i in range(n):
+            x[i] = x_next[i]
+    return y
+
+
+def zoh_simulate(Ad, Bd, C, D, U, x0=None):
+    """Simulate a discrete system from the state ``x0`` with inputs ``U``.
+
+    The output at sample ``k`` is ``C x[k] + D U[:, k]``, and the state advances with
+    ``x[k+1] = Ad x[k] + Bd U[:, k]``. The loop is compiled with Numba.
+
+    Parameters
+    ----------
+    Ad : numpy.ndarray, shape (n, n)
+        Discrete state matrix.
+    Bd : numpy.ndarray, shape (n, m)
+        Discrete input matrix.
+    C : numpy.ndarray, shape (p, n)
+        Output matrix.
+    D : numpy.ndarray, shape (p, m)
+        Feedthrough matrix.
+    U : numpy.ndarray, shape (m, N)
+        Inputs, one row per input and one column per sample.
+    x0 : numpy.ndarray, shape (n,), optional
+        Initial state. Default is zero.
+
+    Returns
+    -------
+    numpy.ndarray, shape (p, N)
+        Outputs at every sample.
+    """
+    Ad = np.ascontiguousarray(Ad, dtype=float)
+    Bd = np.ascontiguousarray(Bd, dtype=float)
+    C = np.ascontiguousarray(C, dtype=float)
+    D = np.ascontiguousarray(D, dtype=float)
+    U = np.ascontiguousarray(U, dtype=float)
+    if x0 is None:
+        x0 = np.zeros(Ad.shape[0])
+    x0 = np.ascontiguousarray(x0, dtype=float)
+    return _zoh_kernel(Ad, Bd, C, D, U, x0)

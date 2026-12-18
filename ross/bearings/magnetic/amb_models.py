@@ -478,7 +478,6 @@ def rotor_example_amb_simple(ambs=True):
     if ambs:
         bearings = [
             MagneticBearingElement(n=n, **amb_params, tag=f"AMB_{n}")
-            # for n in [1, n_elements - 1]
             for n in [1]
         ]
     else:

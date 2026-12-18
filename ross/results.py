@@ -17,7 +17,6 @@ from plotly import graph_objects as go
 from plotly.subplots import make_subplots
 from prettytable import PrettyTable
 from scipy.fft import fft
-import control as ct
 from ross.bearings.magnetic.amb_utils import get_ambs
 
 from ross.plotly_theme import coolwarm_r, tableau_colors
@@ -8163,24 +8162,20 @@ class AmbSystemIdentificationResult(Results):
         Identified models. For ``"time"`` and ``"freq"``, values are
         :class:`control.TransferFunction` objects. For ``"reduce"``, the
         dictionary must contain ``"original_model"`` and ``"reduced_model"``.
-    fits : dict
-        For ``method="reduce"``, frequency-response fitness values indexed
-        by the response plot labels. Data-driven fitness values are stored in
-        ``fit``.
     method : str
         Identification method used to generate the models. Supported values
         are ``"time"``, ``"freq"``, and ``"reduce"``.
-    channel_names : list of str, optional
-        Names for model input channels. When provided with a square MIMO
-        model, these names are used to label current and displacement
-        channels in the reduced frequency-response plot.
+    channel_names : list of str
+        Name of each magnetic-bearing direction, in the order of the inputs and
+        outputs of the models, for example ``"AMB_1 - w"``.
     fit : dict, optional
         Contains ``time`` and ``freq`` mappings from direction keys to
         fitness percentages for data-driven identification and model reduction.
-    time_data, frequency_data, frequency_response : dict, optional
+    time_data, frequency_data : dict, optional
         Time-domain and frequency-domain experiment arrays indexed by
-        identified direction. ``frequency_response`` contains FRFs for all
-        input/output axis pairs. Each defaults to an empty dictionary.
+        identified direction. Each defaults to an empty dictionary. The
+        frequency data of a direction holds its open-loop response ``G_eff``,
+        which is the only frequency response stored by the identification.
 
     Examples
     --------
@@ -8189,7 +8184,6 @@ class AmbSystemIdentificationResult(Results):
     >>> t = np.linspace(0.0, 1.0, 11)
     >>> result = AmbSystemIdentificationResult(
     ...     models={"test": ct.tf([1.0], [1.0, 1.0])},
-    ...     fits={"test": 95.0},
     ...     method="time",
     ... )
     >>> result.method
@@ -8201,13 +8195,11 @@ class AmbSystemIdentificationResult(Results):
     def __init__(
         self,
         models,
-        fits,
         method,
         channel_names=None,
         fit=None,
         time_data=None,
         frequency_data=None,
-        frequency_response=None,
         seed=0,
     ):
         """Initialize an active magnetic bearing identification result.
@@ -8218,28 +8210,23 @@ class AmbSystemIdentificationResult(Results):
             Identified models, indexed by experiment key, or a dictionary
             containing ``"original_model"`` and ``"reduced_model"`` when
             ``method`` is ``"reduce"``.
-        fits : dict
-            For ``method="reduce"``, frequency-response fitness values indexed
-            by the response plot labels. Data-driven fitness values are stored
-            in ``fit``.
         method : str
             Identification method. Supported values are ``"time"``,
             ``"freq"``, and ``"reduce"``.
-        channel_names : list of str, optional
-            Optional names for the input channels of a reduced MIMO model.
+        channel_names : list of str
+            Name of each magnetic-bearing direction, in the order of the inputs and
+            outputs of the models, for example ``"AMB_1 - w"``.
         fit : dict, optional
             Contains ``time`` and ``freq`` mappings from direction keys to
             fitness percentages for data-driven identification and reduction.
-        time_data, frequency_data, frequency_response : dict, optional
+        time_data, frequency_data : dict, optional
             Time-domain and frequency-domain experiment arrays indexed by
-            identified direction. ``frequency_response`` contains FRFs for all
-            input/output axis pairs. Each defaults to an empty dictionary.
+            identified direction. Each defaults to an empty dictionary. The
+            frequency data of a direction holds its open-loop response ``G_eff``,
+            which is the only frequency response stored by the identification.
         seed : int or None, optional
             Seed of the pseudo-random disturbances used by the identification,
             kept so that the result can be reproduced. Default is 0.
-        seed : int or None, optional
-            Seed used to generate the pseudo-random disturbances. Stored so the
-            result can be reproduced. Default is 0.
 
         Examples
         --------
@@ -8248,7 +8235,6 @@ class AmbSystemIdentificationResult(Results):
         >>> t = np.arange(5, dtype=float) * 0.1
         >>> result = AmbSystemIdentificationResult(
         ...     models={"test": ct.tf([1.0], [1.0, 1.0])},
-        ...     fits={"test": 95.0},
         ...     method="time",
         ... )
         >>> result.channel_names is None
@@ -8257,15 +8243,11 @@ class AmbSystemIdentificationResult(Results):
         {}
         """
         self.models = models
-        self.fits = fits
         self.fit = fit
         self.method = method
         self.channel_names = channel_names
         self.time_data = {} if time_data is None else time_data
         self.frequency_data = {} if frequency_data is None else frequency_data
-        self.frequency_response = (
-            {} if frequency_response is None else frequency_response
-        )
         self.seed = seed
 
     def plot_time_data(
@@ -8337,11 +8319,11 @@ class AmbSystemIdentificationResult(Results):
                 if time_fitness is not None
                 else None
             )
-            time = Q_(data["t_ident"], "s").to(time_units).m
-            disturbance = Q_(data["d_ident"], "m").to(disturbance_units).m
-            current = Q_(data["current_ident"], "A").to(current_units).m
-            displacement = Q_(data["disp_ident"], "m").to(displacement_units).m
-            model_output = Q_(data["model_output_ident"], "m").to(displacement_units).m
+            time = Q_(data["t_time"], "s").to(time_units).m
+            disturbance = Q_(data["d_time"], "m").to(disturbance_units).m
+            current = Q_(data["current_time"], "A").to(current_units).m
+            displacement = Q_(data["disp_time"], "m").to(displacement_units).m
+            model_output = Q_(data["model_output_time"], "m").to(displacement_units).m
             time_disturbance, disturbance = _decimate_series(
                 time, disturbance, max_points
             )
@@ -8434,6 +8416,7 @@ class AmbSystemIdentificationResult(Results):
     def plot_frequency_data(
         self,
         frequency_units="Hz",
+        magnitude_units="m/A",
         fig=None,
         fig_kwargs=None,
     ):
@@ -8453,6 +8436,9 @@ class AmbSystemIdentificationResult(Results):
         ----------
         frequency_units : str, optional
             Units for the frequency axis. Default is "Hz".
+        magnitude_units : str, optional
+            Units for the magnitude axis. The magnitude is stored in m/A and is
+            converted to these units. Default is "m/A".
         fig : plotly.graph_objects.Figure, optional
             Two-row subplot figure to which traces will be added. If None, a
             new figure is created.
@@ -8480,6 +8466,7 @@ class AmbSystemIdentificationResult(Results):
 
         # Lowest frequency shown on every frequency axis of the identification.
         f_min = Q_(1.0, "Hz").to(frequency_units).m
+        magnitude_factor = Q_(1.0, "m/A").to(magnitude_units).m
         f_max = 0.0
         colors = list(tableau_colors.values())
         for index, (key, data) in enumerate(self.frequency_data.items()):
@@ -8499,13 +8486,15 @@ class AmbSystemIdentificationResult(Results):
             f_max = max(f_max, float(frequency.max()))
 
             color = colors[index % len(colors)]
-            magnitude = np.asarray(data["abs_fr"])[in_range]
-            model_magnitude = np.asarray(data["model_magnitude"])[in_range]
-            phase = np.asarray(data["phase_fr"])[in_range]
+            magnitude = np.asarray(data["abs_freq"])[in_range] * magnitude_factor
+            model_magnitude = (
+                np.asarray(data["model_magnitude"])[in_range] * magnitude_factor
+            )
+            phase = np.asarray(data["phase_freq"])[in_range]
             model_phase = np.asarray(data["model_phase"])[in_range]
 
             for row, measured, predicted, quantity in (
-                (1, magnitude, model_magnitude, "Magnitude (m/A)"),
+                (1, magnitude, model_magnitude, f"Magnitude ({magnitude_units})"),
                 (2, phase, model_phase, "Phase (rad)"),
             ):
                 fig.add_trace(
@@ -8553,7 +8542,7 @@ class AmbSystemIdentificationResult(Results):
             x_range = [np.log10(f_min), np.log10(f_max)]
             fig.update_xaxes(range=x_range, row=1, col=1)
             fig.update_xaxes(range=x_range, row=2, col=1)
-        fig.update_yaxes(title_text="Magnitude (m/A)", row=1, col=1)
+        fig.update_yaxes(title_text=f"Magnitude ({magnitude_units})", row=1, col=1)
         fig.update_yaxes(title_text="Phase (rad)", row=2, col=1)
         fig.update_layout(title="Identification Frequency Data", **fig_kwargs)
         return fig

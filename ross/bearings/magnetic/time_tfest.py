@@ -12,12 +12,13 @@ Nonlinear refinement of the closed-loop output error (CLOE), with the prediction
 algorithm.
 
 The simulations of the candidate models use a balanced state-space realization,
-discretized exactly (``expm`` of augmented matrices) under a zero-order hold, and
-simulated sample by sample. ``ct.forced_response`` and ``ct.c2d`` are not
-used in the cost functions. The filtered-derivative filters (SVF and IV prefilters) use
-a controllable realization whose states are the filtered derivatives, simulated in the
-same way. The sample-by-sample loops (``_sim_loop`` and ``_filter_loop``) are compiled
-with Numba (``njit``). Balancing and discretization remain in SciPy.
+discretized exactly under a zero-order hold, and simulated sample by sample. The
+balancing, the discretization, the simulation and the fit are the shared functions
+of ``ross.utils``. ``ct.forced_response`` and ``ct.c2d`` are not used in the cost
+functions. The filtered-derivative filters (SVF and IV prefilters) use a
+controllable realization whose states are the filtered derivatives, simulated in
+the same way. The sample-by-sample loop of the filters (``_filter_loop``) is
+compiled with Numba (``njit``).
 
 The IV prefilter is ``1/A_s(p)``, where ``A_s`` is ``A`` with the right-half-plane
 roots reflected. Only the prefilter is mirrored: the closed loop uses the original
@@ -33,9 +34,15 @@ from dataclasses import dataclass
 
 import control as ct
 import numpy as np
-import scipy.linalg as sla
 from numba import njit
 from scipy.optimize import least_squares
+
+from ross.bearings.magnetic.amb_utils import (
+    balance_state_space,
+    fit_percent,
+    zoh_discretize,
+    zoh_simulate,
+)
 
 __all__ = ["TimeTfestResult", "time_tfest"]
 
@@ -109,9 +116,10 @@ def _split(theta, n_poles):
 
 
 def _tf_to_ss(num, den):
-    """Controllable canonical form of num(p)/den(p), monic den, descending powers.
+    """Return the controllable canonical form of num(p)/den(p).
 
-    Returns (A, B, C, d), with d the direct term as a 1x1 matrix.
+    The denominator is monic, and the coefficients are in descending powers. Returns
+    (A, B, C, d), with d the direct term as a 1x1 matrix.
     """
     num = np.asarray(num, dtype=float)
     den = np.asarray(den, dtype=float)
@@ -129,7 +137,7 @@ def _tf_to_ss(num, den):
 
 
 def _plant_ss(theta, n_poles):
-    """Normalized realization of Ĝ(p) = B(p)/A(p) from θ."""
+    """Return the normalized realization of Ĝ(p) = B(p)/A(p) from θ."""
     a, b = _split(theta, n_poles)
     return _tf_to_ss(b, a)
 
@@ -159,64 +167,15 @@ def _closed_loop(Ap, Bp, Cp, Dp, Ac, Bc, Cc, Dc):
 
 
 def _plant_closed(theta, n_poles, ctrl):
-    """Normalized closed loop of Ĝ(θ) with the normalized controller ``ctrl``."""
+    """Return the closed loop of Ĝ(θ) with the normalized controller ``ctrl``."""
     Ap, Bp, Cp, Dp = _plant_ss(theta, n_poles)
     Ac, Bc, Cc, Dc = ctrl
     return _closed_loop(Ap, Bp, Cp, float(Dp[0, 0]), Ac, Bc, Cc, float(Dc[0, 0]))
 
 
 def _is_stable(A):
-    """True if all eigenvalues of A are in the open left half-plane."""
+    """Return True if all eigenvalues of A are in the open left half-plane."""
     return bool(np.all(np.linalg.eigvals(A).real < 0))
-
-
-def _balance(A):
-    """Diagonal equalization scale (similarity). Returns the vector of scales."""
-    _, (scale, _) = sla.matrix_balance(A, permute=False, separate=True)
-    return scale
-
-
-def _zoh(A, B, Ts):
-    """Exact ZOH discretization through the exponential of the augmented matrix."""
-    n, m = B.shape
-    M = np.zeros((n + m, n + m))
-    M[:n, :n] = A
-    M[:n, n:] = B
-    E = sla.expm(M * Ts)
-    return E[:n, :n], E[:n, n:]
-
-
-@njit
-def _sim_loop(Ad, bd, Cb, dv, u, x0):
-    """Sample-by-sample loop of the discrete model, compiled with Numba.
-
-    For each k: y_k = Cb x_k + dv u_k and x_{k+1} = Ad x_k + bd u_k, from the initial
-    state x0. The new state goes to a separate buffer, so the whole x_k enters both y_k
-    and x_{k+1}. Returns an array (q, N).
-    """
-    n = Ad.shape[0]
-    q = Cb.shape[0]
-    N = u.shape[0]
-    out = np.empty((q, N))
-    x = np.empty(n)
-    x_next = np.empty(n)
-    for i in range(n):
-        x[i] = x0[i]
-    for k in range(N):
-        uk = u[k]
-        for i in range(q):
-            acc = dv[i] * uk
-            for j in range(n):
-                acc += Cb[i, j] * x[j]
-            out[i, k] = acc
-        for i in range(n):
-            acc = bd[i] * uk
-            for j in range(n):
-                acc += Ad[i, j] * x[j]
-            x_next[i] = acc
-        for i in range(n):
-            x[i] = x_next[i]
-    return out
 
 
 @njit
@@ -259,52 +218,38 @@ def _filter_loop(Ad, bd, Cmat, dvec, U, x0):
 def _simulate(A, B, C, D, Ts, u):
     """Response of (A, B, C, D) to the sampled input ``u``, from zero state x_0 = 0.
 
-    The realization is balanced by a diagonal scale (similarity) before the
-    discretization in ``_zoh``. The sample-by-sample loop is ``_sim_loop``,
-    compiled with Numba. Returns an array (q, N), with q output rows.
+    The realization is balanced, discretized under a zero-order hold and simulated
+    with the shared functions of ``ross.utils``. Returns an array (q, N), with q output
+    rows.
     """
-    scale = _balance(A)
-    Ab = A * scale[None, :] / scale[:, None]
-    Bb = B / scale[:, None]
-    Cb = C * scale[None, :]
-    Ad, Bd = _zoh(Ab, Bb, Ts)
-    bd = Bd[:, 0]
-    dv = np.ravel(D).astype(float)
-    u = np.asarray(u, dtype=float)
-    x0 = np.zeros(Ad.shape[0])
-    return _sim_loop(
-        np.ascontiguousarray(Ad),
-        np.ascontiguousarray(bd),
-        np.ascontiguousarray(Cb),
-        np.ascontiguousarray(dv),
-        np.ascontiguousarray(u),
-        np.ascontiguousarray(x0),
-    )
+    A_b, B_b, C_b, _ = balance_state_space(A, B, C)
+    Ad, Bd = zoh_discretize(A_b, B_b, Ts)
+    D_col = np.ravel(D).astype(float).reshape(-1, 1)
+    u_row = np.asarray(u, dtype=float).reshape(1, -1)
+    return zoh_simulate(Ad, Bd, C_b, D_col, u_row)
 
 
 def _filter_bank(den, signals, Ts):
-    """Filtered derivatives p^k/den(p) of each signal, for k = 0..n.
+    """Return the filtered derivatives p^k/den(p) of each signal, for k = 0..n.
 
     A single controllable realization of 1/den(p) is used, whose states are the
     filtered derivatives. The signals (columns of ``signals``) are simulated together,
     sample by sample, under a zero-order hold at ``Ts``, from zero state. The
-    loop is ``_filter_loop``, compiled with Numba. Returns an array (n+1, c, N).
+    balancing and the discretization are those of ``ross.utils``, and the loop is
+    ``_filter_loop``, compiled with Numba. Returns an array (n+1, c, N).
     """
     den = np.asarray(den, dtype=float)
     n = den.size - 1
     A, B, _, _ = _tf_to_ss(np.array([1.0]), den)
-    scale = _balance(A)
-    Ab = A * scale[None, :] / scale[:, None]
-    Bb = B / scale[:, None]
     Cs, ds = [], []
     for k in range(n + 1):
         num = np.zeros(k + 1)
         num[0] = 1.0
         _, _, Ck, dk = _tf_to_ss(num, den)
-        Cs.append(Ck[0] * scale)
+        Cs.append(Ck[0])
         ds.append(dk[0, 0])
-    Cmat = np.array(Cs)
-    Ad, Bd = _zoh(Ab, Bb, Ts)
+    Ab, Bb, Cmat, _ = balance_state_space(A, B, np.array(Cs))
+    Ad, Bd = zoh_discretize(Ab, Bb, Ts)
     dvec = np.array(ds)
     U = np.asarray(signals, dtype=float)
     x0 = np.zeros((Ad.shape[0], U.shape[1]))
@@ -352,7 +297,7 @@ def _mirror_poly(den):
 
 
 def _iv_valid(theta, n_poles, ctrl):
-    """Accepted IV candidate: finite, with a stable closed loop."""
+    """Return True for an accepted IV candidate: finite, with a stable closed loop."""
     if not np.all(np.isfinite(theta)):
         return False
     A_cl = _plant_closed(theta, n_poles, ctrl)[0]
@@ -406,7 +351,7 @@ def _iv_refine(theta0, y_n, u_n, r_n, n_poles, n_zeros, ctrl, Ts_n, max_iter, to
 
 
 def _predict(theta, n_poles, r_n, ctrl, Ts_n):
-    """Simulated output (normalized) in closed loop, or None if the closed loop is unstable."""
+    """Return the closed-loop output (normalized), or None if the loop is unstable."""
     A_cl, B_cl, C_out, D_out = _plant_closed(theta, n_poles, ctrl)
     if not _is_stable(A_cl):
         return None
@@ -421,12 +366,6 @@ def _to_physical(theta, n_poles, n_zeros, omega_c, gain):
     den = a * omega_c**i
     num = gain * b_full * omega_c**i
     return num, den
-
-
-def _fit_percent(y_n, y_hat):
-    """MATLAB fit: 100 * (1 - norm(y - y_hat) / norm(y - mean(y)))."""
-    dev = np.linalg.norm(y_n - y_n.mean())
-    return float(100.0 * (1.0 - np.linalg.norm(y_n - y_hat) / dev))
 
 
 def time_tfest(
@@ -575,6 +514,7 @@ def time_tfest(
             )
 
     def predict(theta):
+        """Return the closed-loop prediction for theta, or None if it is unstable."""
         return _predict(theta, n, r_n, ctrl, Ts_n)
 
     init_fit, init_cost = {}, {}
@@ -585,7 +525,7 @@ def time_tfest(
             init_fit[name] = float("nan")
         else:
             init_cost[name] = float(np.sum((y_n - pred) ** 2))
-            init_fit[name] = _fit_percent(y_n, pred)
+            init_fit[name] = fit_percent(y_n, pred)
 
     if init_method == "all":
         chosen = min(cands, key=lambda k: init_cost[k])
@@ -598,6 +538,7 @@ def time_tfest(
         )
 
     def residual(theta):
+        """Return the prediction error, or a large penalty if the model is unstable."""
         pred = predict(theta)
         if pred is None or not np.all(np.isfinite(pred)):
             return 10.0 * y_n
@@ -617,7 +558,7 @@ def time_tfest(
         cost = float("nan")
     else:
         y_hat = pred
-        fit = _fit_percent(y_n, y_hat)
+        fit = fit_percent(y_n, y_hat)
         cost = float(sigma_y**2 * np.sum((y_n - y_hat) ** 2))
     A_cl, _, _, _ = _plant_closed(theta, n, ctrl)
     closed_loop_stable = _is_stable(A_cl)

@@ -1,5 +1,11 @@
+"""Reduced state-space model of a rotor with magnetic bearings.
+
+This module provides :class:`ReduceModel`, which builds a multi-input, multi-output
+state-space model of a rotor whose magnetic bearings are the controlled inputs, after
+a modal reduction of the rotor.
+"""
+
 import control as ct
-import matplotlib.pyplot as plt
 import numpy as np
 from scipy.linalg import eigh, block_diag
 
@@ -55,30 +61,17 @@ class ReduceModel:
         >>> rotor = rotor_example_amb_simple()
         >>> reducer = ReduceModel(rotor, speed=0.0, num_modes=4)
         """
-
         # Model configuration
         self.rotor = rotor  # Rotor model to be reduced
         self.speed = speed  # Operating speed of the rotor
         self.num_modes = num_modes  # Number of modes retained in the reduction
 
-        # Rotor and magnetic bearing data
+        # Rotor and magnetic bearing data, read from the rotor by process_rotor
         self.n_dof = None  # Number of rotor degrees of freedom
-        self.n_amb = None  # Number of active magnetic bearings
-        self.node = None  # Nodes where magnetic bearings are installed
-        self.k_s = None  # Magnetic bearing stiffness coefficients
-        self.k_i = None  # Magnetic bearing current-force coefficients
-        self.amb = None  # Magnetic bearing reference
-
-        # State-space dimensions and state
-        self.n_x = None  # Number of state variables
-        self.n_u = None  # Number of control inputs
-        self.x = None  # Current state vector
-
-        # Original system models
-        self.original_model_v = None  # Original vertical system model
-        self.original_model_w = None  # Original horizontal system model
-        self.G_v = None  # Vertical system transfer function
-        self.G_w = None  # Horizontal system transfer function
+        self.n_amb = 0  # Number of active magnetic bearings
+        self.node = []  # Nodes where magnetic bearings are installed
+        self.k_s = []  # Magnetic bearing stiffness coefficients
+        self.k_i = []  # Magnetic bearing current-force coefficients
 
         # Modal reduction matrices
         self.Phi = None  # Modal basis matrix
@@ -101,7 +94,9 @@ class ReduceModel:
         Notes
         -----
         Each magnetic bearing contributes two controlled directions, one for
-        each transverse axis.
+        each transverse axis. The magnetic bearings are removed from ``rotor``,
+        which is modified in place. A rotor without magnetic bearings keeps the
+        data read earlier, so the method can be called again.
 
         Examples
         --------
@@ -111,38 +106,30 @@ class ReduceModel:
         >>> reducer.n_amb > 0
         True
         """
-
         self.n_dof = self.rotor.ndof
 
-        # Identifying magnetic bearings
         magnetic_bearings = [
             brg
             for brg in self.rotor.bearing_elements
             if isinstance(brg, MagneticBearingElement)
         ]
-        self.n_amb = len(magnetic_bearings)
 
-        # Initialize lists
-        self.k_i, self.k_s, self.node = [], [], []
+        # The bearings are read and removed only while the rotor still has them, so
+        # a second call keeps the data read by the first one.
+        if magnetic_bearings:
+            self.n_amb = len(magnetic_bearings)
+            self.k_i, self.k_s, self.node = [], [], []
 
-        for amb in magnetic_bearings:
-            # Constants
-            self.k_i.extend([amb.ki, amb.ki])
-            self.k_s.extend([amb.ks, amb.ks])
-            self.node.extend([amb.n, amb.n])
+            for amb in magnetic_bearings:
+                self.k_i.extend([amb.ki, amb.ki])
+                self.k_s.extend([amb.ks, amb.ks])
+                self.node.extend([amb.n, amb.n])
 
-        # Removing AMBs from model
-        self.rotor.bearing_elements = [
-            brg
-            for brg in self.rotor.bearing_elements
-            if not isinstance(brg, MagneticBearingElement)
-        ]
-
-        self.n_dof = self.rotor.ndof
-        self.n_x = 2 * self.n_dof
-        self.n_u = self.n_dof
-
-        self.x = np.zeros((self.n_x, 1))
+            self.rotor.bearing_elements = [
+                brg
+                for brg in self.rotor.bearing_elements
+                if not isinstance(brg, MagneticBearingElement)
+            ]
 
     def setup_modal_domain(self):
         """Compute the modal basis and reduced rotor matrices.
@@ -167,7 +154,6 @@ class ReduceModel:
         >>> reducer = ReduceModel(rotor_example_amb_simple())
         >>> reducer.setup_modal_domain()
         """
-
         self.process_rotor()
 
         modal_reduction = True
@@ -227,7 +213,6 @@ class ReduceModel:
         >>> reduced_model.ninputs > 0 and reduced_model.noutputs > 0
         True
         """
-
         self.setup_modal_domain()
 
         theta = np.pi / 4  # Bearing orientation angle (45 degrees)

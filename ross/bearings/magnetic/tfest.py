@@ -23,11 +23,7 @@ Comparison with MATLAB R2024a:
 
 - For frequency-response data without an initial model, MATLAB ``tfest`` uses
   an iterative rational fit and does not refine it afterwards.
-- The reported loss function is the unweighted mean of abs(G - H)**2, the same
-  quantity minimized here.
-- With 8 poles and 5 zeros, on the experimental data used during development,
-  this function reproduced the MATLAB model with relative differences of about
-  1e-5 in the coefficients (fit of 98.107%).
+- The reported cost is the sum of abs(G - H)**2, the quantity minimized here.
 
 The core of the MATLAB routine is closed source, so the algorithms are not
 claimed to be identical. Small differences may be legitimate on other data,
@@ -39,6 +35,8 @@ from dataclasses import dataclass
 import control as ct
 import numpy as np
 from scipy.optimize import least_squares
+
+from ross.bearings.magnetic.amb_utils import fit_percent
 
 __all__ = ["TfestResult", "tfest"]
 
@@ -60,7 +58,7 @@ class TfestResult:
     fit_percent : float
         ``100 * (1 - norm(G - H) / norm(G - mean(G)))``, as in the MATLAB "Fit
         to estimation data". It is 100 for an exact fit, may be negative when
-        the model is worse than the mean, and is NaN if G is constant.
+        the model is worse than the mean, and is 0 if G is constant.
     n_iterations : int
         Number of function evaluations used by the refinement.
     stable : bool
@@ -177,6 +175,7 @@ def _refine(theta0, s, G, n_poles, n_zeros, max_nfev):
     """Minimize the complex output error starting from ``theta0``."""
 
     def residual(theta):
+        """Return the real and imaginary parts of the complex output error."""
         model = _model_response(theta, s, n_poles, n_zeros)
         r = G - model
         return np.concatenate([r.real, r.imag])
@@ -287,19 +286,14 @@ def tfest(
     rmse = float(np.sqrt(np.mean(np.abs(residual) ** 2)))
     cost = float(np.sum(np.abs(residual) ** 2))
 
-    # Same definition as the MATLAB "Fit to estimation data".
-    deviation = np.sqrt(np.sum(np.abs(G - G.mean()) ** 2))
-    if deviation > 0:
-        fit_percent = float(100.0 * (1.0 - np.sqrt(cost) / deviation))
-    else:
-        fit_percent = float("nan")
+    fit = fit_percent(G, model)
 
     return TfestResult(
         numerator=num,
         denominator=den,
         rmse=rmse,
         cost=cost,
-        fit_percent=fit_percent,
+        fit_percent=fit,
         n_iterations=int(n_eval),
         stable=stable,
         n_sk_iterations=int(n_sk),

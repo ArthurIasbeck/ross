@@ -1,12 +1,20 @@
+"""Time-response simulation of a rotor with active magnetic bearings.
+
+This module provides :class:`AmbTimeResponse`, which simulates the rotor in closed loop
+with the magnetic-bearing controllers, including the sensor disturbances used by the
+identification.
+"""
+
 import time
 
 import numpy as np
 from scipy import signal
-from scipy.linalg import block_diag, eigh, matrix_balance
+from scipy.linalg import block_diag, eigh
 import control as ct
 from copy import deepcopy
 
 from ross import MagneticBearingElement
+from ross.bearings.magnetic.amb_utils import balance_state_space
 
 
 class AmbTimeResponse:
@@ -68,7 +76,6 @@ class AmbTimeResponse:
         >>> sim.run() # doctest: +ELLIPSIS
         Simulation time: ...
         """
-
         # Simulation Parameters
         self.speed = speed  # Rotor speed in rad/s
 
@@ -379,13 +386,10 @@ class AmbTimeResponse:
 
         tic = time.time()
 
-        A_bal, (scale, _) = matrix_balance(self.A_cl, permute=False, separate=True)
-        sys = signal.lti(
-            A_bal,
-            self.B_cl / scale[:, None],
-            self.C_cl * scale[None, :],
-            self.D_cl,
+        A_bal, B_bal, C_bal, scale = balance_state_space(
+            self.A_cl, self.B_cl, self.C_cl
         )
+        sys = signal.lti(A_bal, B_bal, C_bal, self.D_cl)
         Phi_T = np.transpose(self.Phi)
         M = self.rotor.M(self.speed)
 

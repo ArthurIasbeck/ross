@@ -1,11 +1,24 @@
+"""Identification of single-direction magnetic-bearing models.
+
+This module provides :class:`SystemIdentification`, which fits a transfer function to
+the closed-loop time response (``"time"``) or to the open-loop frequency response
+recovered from the closed-loop chirp response (``"freq"``). It also provides the
+disturbance generators and the zero-order-hold simulation used by the identification.
+"""
+
 import time
 from warnings import warn
 
 import control as ct
 import numpy as np
-from scipy.linalg import expm, matrix_balance
 from scipy.signal import chirp
 
+from ross.bearings.magnetic.amb_utils import (
+    balance_state_space,
+    fit_percent,
+    zoh_discretize,
+    zoh_simulate,
+)
 from ross.bearings.magnetic.tfest import tfest
 from ross.bearings.magnetic.time_tfest import time_tfest
 from ross.utils import compute_freq_resp
@@ -82,8 +95,9 @@ def get_prbs_ident_disturbance(
     True
     """
     if np.round(changing_time / dt) <= 10:
-        print(
-            "Warning: changing_time is too short for the given dt. Consider increasing changing_time or decreasing dt."
+        warn(
+            "changing_time is too short for the given dt. Consider increasing "
+            "changing_time or decreasing dt."
         )
 
     rng = _make_rng(seed)
@@ -252,7 +266,8 @@ def resolve_disturbance_signal(signal, dt=None):
     Returns
     -------
     t : numpy.ndarray
-        Sampling instants, starting at zero. They are returned as given, not rebuilt.
+        Sampling instants, shifted so that the first one is zero. The shift does not
+        change the response of the linear system, which starts from a zero state.
     u : numpy.ndarray
         Disturbance values, with the same number of samples as ``t``.
     dt : float
@@ -262,8 +277,7 @@ def resolve_disturbance_signal(signal, dt=None):
     ------
     ValueError
         If the shapes differ, there are fewer than two samples, a value is not finite,
-        ``t`` does not start at zero or is not uniformly spaced, or ``dt`` disagrees
-        with ``t``.
+        ``t`` is not uniformly spaced, or ``dt`` disagrees with ``t``.
 
     Warns
     -----
@@ -309,8 +323,7 @@ def resolve_disturbance_signal(signal, dt=None):
             )
         if not np.all(np.isfinite(t)):
             raise ValueError("The time vector must be finite.")
-        if t[0] != 0:
-            raise ValueError("The time vector must start at zero.")
+        t = t - t[0]
         spacing = (t[-1] - t[0]) / (u.size - 1)
         if spacing <= 0:
             raise ValueError("The time vector must be increasing.")
@@ -327,8 +340,8 @@ def resolve_disturbance_signal(signal, dt=None):
 
     if abs(u[0]) > 1e-3 * np.max(np.abs(u)):
         warn(
-            "The disturbance does not start near zero. The identification assumes a "
-            "zero initial state, so the first samples bias the fit."
+            "The disturbance does not start near zero, which biases the identification. "
+            "The identification assumes a zero initial state."
         )
     return t, u, dt
 
@@ -375,92 +388,6 @@ def estimate_excitation_band(t, u, threshold_db=-40.0):
     return float(freqs[inside[0]]), float(freqs[inside[-1]])
 
 
-def _zoh_matrices(A, B, dt):
-    """
-    Return the exact zero-order-hold matrices of a continuous system.
-
-    The discrete state is ``x[k+1] = Ad x[k] + Bd u[k]``, with ``Ad`` and ``Bd``
-    taken from the exponential of the augmented matrix ``[[A dt, B dt], [0, 0]]``.
-
-    Parameters
-    ----------
-    A : ndarray, shape (n, n)
-        State matrix.
-    B : ndarray, shape (n, m)
-        Input matrix.
-    dt : float
-        Sampling interval in seconds.
-
-    Returns
-    -------
-    Ad, Bd : ndarray
-        Discrete state and input matrices.
-    """
-    n, m = B.shape
-    augmented = np.zeros((n + m, n + m))
-    augmented[:n, :n] = A * dt
-    augmented[:n, n:] = B * dt
-    exponential = expm(augmented)
-    return exponential[:n, :n], exponential[:n, n:]
-
-
-def zoh_forced_response(system, T, U, block_size=50_000):
-    """
-    Simulate a linear system with a zero-order-hold input.
-
-    Each input sample is held constant over its sampling interval, which is how
-    the magnetic-bearing data are generated and identified. The response is the
-    exact zero-order-hold discretization. ``control.forced_response`` interpolates
-    the input linearly instead, so the two responses differ.
-
-    The samples are simulated in blocks of ``block_size``. The state is carried
-    from one block to the next, so the result does not depend on the block size.
-    Only the outputs are returned and only one block of state history is kept in
-    memory, instead of the whole ``N x n`` history.
-
-    Parameters
-    ----------
-    system : control.TransferFunction or control.StateSpace
-        Linear time-invariant system.
-    T : array_like
-        Uniformly spaced sampling instants, with shape (N,).
-    U : array_like
-        Input, with shape (N,) for one input or (m, N) for m inputs, in the layout
-        of ``control.forced_response``.
-    block_size : int, optional
-        Number of samples simulated at once. Default is 50 000.
-
-    Returns
-    -------
-    numpy.ndarray
-        Outputs with shape (N,) for one output, or (p, N) for p outputs, in the
-        layout of ``control.forced_response(...).outputs``.
-    """
-    ss = ct.ss(system)
-    t = np.asarray(T, dtype=float).ravel()
-    u = np.asarray(U, dtype=float)
-    u = u.reshape(1, -1) if u.ndim == 1 else u
-    if ss.nstates == 0:
-        y = np.asarray(ss.D, dtype=float) @ u
-    else:
-        C = np.asarray(ss.C, dtype=float)
-        D = np.asarray(ss.D, dtype=float)
-        Ad, Bd = _zoh_matrices(
-            np.asarray(ss.A, float), np.asarray(ss.B, float), t[1] - t[0]
-        )
-        x = np.zeros(ss.nstates)
-        y = np.empty((C.shape[0], t.size))
-        for start in range(0, t.size, block_size):
-            stop = min(start + block_size, t.size)
-            Bu = Bd @ u[:, start:stop]
-            states = np.empty((stop - start, x.size))
-            for k in range(stop - start):
-                states[k] = x
-                x = Ad @ x + Bu[:, k]
-            y[:, start:stop] = C @ states.T + D @ u[:, start:stop]
-    return y[0] if y.shape[0] == 1 else y
-
-
 def _balanced_ss(system):
     """
     Return a balanced state-space realization of a linear system.
@@ -488,13 +415,51 @@ def _balanced_ss(system):
     system = ct.ss(system)
     if system.nstates == 0:
         return system
-    A, (scale, _) = matrix_balance(system.A, permute=False, separate=True)
-    return ct.ss(
-        A,
-        system.B / scale[:, None],
-        system.C * scale,
-        system.D,
-    )
+    A, B, C, _ = balance_state_space(system.A, system.B, system.C)
+    return ct.ss(A, B, C, system.D)
+
+
+def zoh_forced_response(system, T, U):
+    """
+    Simulate a linear system with a zero-order-hold input.
+
+    Each input sample is held constant over its sampling interval, which is how
+    the magnetic-bearing data are generated and identified. The response is the
+    exact zero-order-hold discretization, computed by
+    :func:`ross.utils.zoh_discretize` and :func:`ross.utils.zoh_simulate`.
+    ``control.forced_response`` interpolates the input linearly instead, so the two
+    responses differ.
+
+    Parameters
+    ----------
+    system : control.TransferFunction or control.StateSpace
+        Linear time-invariant system.
+    T : array_like
+        Uniformly spaced sampling instants, with shape (N,).
+    U : array_like
+        Input, with shape (N,) for one input or (m, N) for m inputs, in the layout
+        of ``control.forced_response``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Outputs with shape (N,) for one output, or (p, N) for p outputs, in the
+        layout of ``control.forced_response(...).outputs``.
+    """
+    ss = ct.ss(system)
+    t = np.asarray(T, dtype=float).ravel()
+    u = np.asarray(U, dtype=float)
+    u = u.reshape(1, -1) if u.ndim == 1 else u
+    C = np.asarray(ss.C, dtype=float)
+    D = np.asarray(ss.D, dtype=float)
+    if ss.nstates == 0:
+        y = D @ u
+    else:
+        Ad, Bd = zoh_discretize(
+            np.asarray(ss.A, dtype=float), np.asarray(ss.B, dtype=float), t[1] - t[0]
+        )
+        y = zoh_simulate(Ad, Bd, C, D, u)
+    return y[0] if y.shape[0] == 1 else y
 
 
 def _check_required_arguments(method, required):
@@ -546,11 +511,11 @@ class SystemIdentification:
         Reference time vector corresponding to ``i_ref`` and ``y_ref``.
     d_ref : array_like, optional
         Disturbance added to the measured displacement (sensor disturbance).
-        Required only by ``"freq"``.
+        Required by ``"time"`` and ``"freq"``.
     bearing : ross.MagneticBearingElement, optional
         Magnetic bearing of the identified axis. Its
         ``get_analog_controller()`` method provides the controller. Required
-        only by ``"freq"``.
+        by ``"time"`` and ``"freq"``.
 
     Examples
     --------
@@ -573,11 +538,11 @@ class SystemIdentification:
         t_ref : array_like
             Reference time vector corresponding to ``i_ref`` and ``y_ref``.
         d_ref : array_like, optional
-            Sensor disturbance applied during the experiment. Required only by
-            the ``"freq"`` method.
+            Sensor disturbance applied during the experiment. Required by the
+            ``"time"`` and ``"freq"`` methods.
         bearing : ross.MagneticBearingElement, optional
             Magnetic bearing of the identified axis, which provides the
-            controller. Required only by the ``"freq"`` method.
+            controller. Required by the ``"time"`` and ``"freq"`` methods.
 
         Notes
         -----
@@ -594,55 +559,12 @@ class SystemIdentification:
         self.i_ref = i_ref  # Reference input data (current)
         self.y_ref = y_ref  # Reference output data (displacement)
         self.t_ref = t_ref  # Reference time vector
-        self.d_ref = d_ref  # Sensor disturbance, used only by "freq"
-        self.bearing = bearing  # Controller source, used only by "freq"
+        self.d_ref = d_ref  # Sensor disturbance, used by "time" and "freq"
+        self.bearing = bearing  # Controller source, used by "time" and "freq"
 
         self.freq_data = None  # Frequency responses computed by "freq"
 
-        self.result = None  # Result object from the optimization
-
-    def _fitness(self, y_pred):
-        """Calculate the model fitness against the reference output.
-
-        Fitness is expressed as a percentage based on the norm of the
-        prediction error relative to the norm of the reference output after
-        removing its mean.  A perfect prediction has a fitness of 100.0.  If
-        the reference output is constant, the fitness is defined as 0.0.
-
-        Parameters
-        ----------
-        y_pred : array_like
-            Model-predicted output corresponding to ``self.y_ref``.
-
-        Returns
-        -------
-        fitness : float
-            Fitness value in percent.
-
-        Examples
-        --------
-        >>> t = np.arange(3, dtype=float)
-        >>> identification = SystemIdentification(
-        ...     np.zeros(3), np.array([1.0, 2.0, 4.0]), t
-        ... )
-        >>> identification._fitness(np.array([1.0, 2.0, 4.0]))
-        100.0
-
-        A constant reference signal has no variation for comparison, so its
-        fitness is defined as zero:
-
-        >>> identification = SystemIdentification(
-        ...     np.zeros(3), np.ones(3), t
-        ... )
-        >>> identification._fitness(np.zeros(3))
-        0.0
-        """
-        y_ref = np.asarray(self.y_ref)
-        y_pred = np.asarray(y_pred)
-        reference_norm = np.linalg.norm(y_ref - np.mean(y_ref))
-        if reference_norm == 0:
-            return 0.0
-        return float(100 * (1 - np.linalg.norm(y_ref - y_pred) / reference_norm))
+        self.result = None  # Result of the last fit
 
     def simulate_closed_loop(self, model, t, d):
         """
@@ -779,7 +701,7 @@ class SystemIdentification:
         print("Starting identification using the frequency response...")
         tic = time.time()
 
-        f, _, _, closed_loop_fr, _ = compute_freq_resp(
+        f, _, _, closed_loop_freq, _ = compute_freq_resp(
             np.asarray(self.t_ref), np.asarray(self.y_ref), np.asarray(self.d_ref)
         )
         # Outside the excited range the response is only numerical noise.
@@ -789,23 +711,23 @@ class SystemIdentification:
                 f"There are no data between {min_frequency} and {max_frequency} Hz."
             )
         f = f[in_range]
-        closed_loop_fr = closed_loop_fr[in_range]
+        closed_loop_freq = closed_loop_freq[in_range]
         w = 2 * np.pi * f
 
         magnitude, phase, _ = ct.frequency_response(
             self.bearing.get_analog_controller(), w
         )
-        controller_fr = np.atleast_1d(np.squeeze(magnitude * np.exp(1j * phase)))
-        open_loop_fr = -closed_loop_fr / (controller_fr * (1 + closed_loop_fr))
+        controller_freq = np.atleast_1d(np.squeeze(magnitude * np.exp(1j * phase)))
+        open_loop_freq = -closed_loop_freq / (controller_freq * (1 + closed_loop_freq))
 
         self.freq_data = {
             "f": f,
-            "closed_loop_fr": closed_loop_fr,
-            "controller_fr": controller_fr,
-            "open_loop_fr": open_loop_fr,
+            "closed_loop_freq": closed_loop_freq,
+            "controller_freq": controller_freq,
+            "open_loop_freq": open_loop_freq,
         }
 
-        self.result = tfest(w, open_loop_fr, n_poles, n_zeros, **tfest_kwargs)
+        self.result = tfest(w, open_loop_freq, n_poles, n_zeros, **tfest_kwargs)
         model = self.result.to_tf()
         toc = time.time()
 
@@ -894,7 +816,7 @@ class SystemIdentification:
         toc = time.time()
 
         model_response = self.simulate_closed_loop(model, self.t_ref, self.d_ref)
-        fitness = self._fitness(model_response)
+        fitness = fit_percent(self.y_ref, model_response)
         print(f"Identification finished in: {toc - tic:.2f} s")
         print(
             f"Time-domain fit: {self.result.fit_percent:.4f} | "
